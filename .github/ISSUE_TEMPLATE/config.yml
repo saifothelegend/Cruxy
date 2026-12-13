@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/saifothelegend/Cruxy/security/advisories/new
+    about: Anything that could expose someone's token, account or computer. This is private; please don't open a public issue for it.
+  - name: Privacy and install questions
+    url: https://github.com/saifothelegend/Cruxy#-privacy
+    about: Where is my login kept, what does Cruxy connect to, why does Windows warn about the installer?

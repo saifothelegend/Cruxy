@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cruxy: a light, native Discord client for Windows</title>
+<meta name="description" content="Cruxy is a light, native Discord client for Windows written in Rust: purple and see-through, with a game overlay, quests and plugins.">
+<meta property="og:title" content="Cruxy">
+<meta property="og:description" content="A light, native Discord client for Windows, written in Rust.">
+<meta property="og:image" content="cruxy-512.png">
+<link rel="icon" href="cruxy-256.png">
+<style>
+  :root {
+    --bg: #0a0710;
+    --text: #efe9fb;
+    --muted: #a89cc0;
+    --faint: #6f6488;
+    --violet: #a855f7;
+    --violet-deep: #6d28d9;
+    --lilac: #d8b4fe;
+    --glass: rgba(255, 255, 255, 0.045);
+    --glass-edge: rgba(216, 180, 254, 0.14);
+    --radius: 18px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+    color: var(--text);
+    background: var(--bg);
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+  /* The glow behind everything, as the app's transparent theme shows the desktop. */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: -20vmax;
+    z-index: -1;
+    background:
+      radial-gradient(40vmax 30vmax at 18% 12%, rgba(168, 85, 247, 0.28), transparent 70%),
+      radial-gradient(36vmax 28vmax at 86% 30%, rgba(109, 40, 217, 0.30), transparent 70%),
+      radial-gradient(40vmax 30vmax at 50% 105%, rgba(139, 61, 240, 0.22), transparent 70%);
+    animation: drift 24s ease-in-out infinite alternate;
+  }
+  @keyframes drift { to { transform: translate3d(2vmax, -2vmax, 0) rotate(4deg); } }
+  @media (prefers-reduced-motion: reduce) { body::before { animation: none; } }
+
+  a { color: var(--lilac); }
+  .wrap { width: min(1080px, 100% - 40px); margin: 0 auto; }
+
+  nav {
+    position: sticky; top: 0; z-index: 10;
+    backdrop-filter: blur(16px) saturate(140%);
+    -webkit-backdrop-filter: blur(16px) saturate(140%);
+    background: rgba(10, 7, 16, 0.55);
+    border-bottom: 1px solid rgba(216, 180, 254, 0.08);
+  }
+  nav .wrap { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 1.15rem; color: var(--text); text-decoration: none; }
+  .brand img { width: 30px; height: 30px; }
+  nav ul { display: flex; gap: 22px; list-style: none; margin: 0; padding: 0; }
+  nav ul a { color: var(--muted); text-decoration: none; font-size: 0.95rem; }
+  nav ul a:hover { color: var(--text); }
+  @media (max-width: 640px) { nav ul { display: none; } }
+
+  .hero { padding: 96px 0 72px; display: grid; grid-template-columns: 1.15fr 1fr; gap: 48px; align-items: center; }
+  @media (max-width: 860px) { .hero { grid-template-columns: 1fr; padding-top: 56px; } }
+  .eyebrow { color: var(--lilac); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; font-size: 0.8rem; }
+  h1 { font-size: clamp(2.6rem, 6vw, 4.2rem); line-height: 1.04; margin: 12px 0 18px; letter-spacing: -0.02em; }
+  h1 span {
+    background: linear-gradient(100deg, #f3e8ff 0%, var(--lilac) 35%, var(--violet) 70%, #8b5cf6 100%);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .lead { color: var(--muted); font-size: 1.15rem; max-width: 34em; margin: 0 0 30px; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 14px 24px; border-radius: 999px; font-weight: 650; font-size: 1rem;
+    text-decoration: none; transition: transform 0.15s ease, box-shadow 0.2s ease, background 0.2s ease;
+  }
+  .btn-primary {
+    color: #fff;
+    background: linear-gradient(135deg, var(--violet) 0%, var(--violet-deep) 100%);
+    box-shadow: 0 10px 34px -8px rgba(168, 85, 247, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  }
+  .btn-primary:hover { transform: translateY(-2px); box-shadow: 0 16px 40px -8px rgba(168, 85, 247, 0.8), inset 0 1px 0 rgba(255, 255, 255, 0.3); }
+  .btn-ghost { color: var(--text); background: var(--glass); border: 1px solid var(--glass-edge); }
+  .btn-ghost:hover { background: rgba(255, 255, 255, 0.08); }
+  .btn svg { width: 20px; height: 20px; }
+  .meta { color: var(--faint); font-size: 0.88rem; margin-top: 14px; }
+
+  /* A small overlay, drawn: the voice widget over a game. */
+  .scene {
+    position: relative; aspect-ratio: 4 / 3; border-radius: 22px; overflow: hidden;
+    border: 1px solid var(--glass-edge);
+    background:
+      radial-gradient(120% 90% at 70% 110%, #3b1d6e 0%, transparent 60%),
+      linear-gradient(160deg, #1a1230 0%, #0e0a18 60%, #160d27 100%);
+    box-shadow: 0 30px 80px -30px rgba(109, 40, 217, 0.6);
+  }
+  .scene::after {
+    content: ""; position: absolute; inset: auto -10% -35% -10%; height: 70%;
+    background: repeating-linear-gradient(90deg, rgba(216, 180, 254, 0.06) 0 2px, transparent 2px 60px),
+                repeating-linear-gradient(0deg, rgba(216, 180, 254, 0.06) 0 2px, transparent 2px 60px);
+    transform: perspective(300px) rotateX(55deg); transform-origin: top;
+  }
+  .ov { position: absolute; top: 18px; left: 18px; display: flex; flex-direction: column; gap: 9px; z-index: 1; }
+  .ov-game { display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px; border-radius: 999px; background: rgba(10, 7, 16, 0.72); font-size: 0.8rem; font-weight: 600; width: max-content; }
+  .ov-game i { width: 8px; height: 8px; border-radius: 50%; background: #3ba55c; }
+  .ov-row { display: flex; align-items: center; gap: 9px; }
+  .ov-av { position: relative; width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; font-size: 0.9rem; color: #fff; }
+  .ov-av.talk { box-shadow: 0 0 0 2.5px #0a0710, 0 0 0 5px #3ba55c; animation: talk 1.6s ease-in-out infinite; }
+  @keyframes talk { 50% { box-shadow: 0 0 0 2.5px #0a0710, 0 0 0 5px rgba(59, 165, 92, 0.35); } }
+  .ov-av.deco::before { content: ""; position: absolute; inset: -6px; border-radius: 50%; border: 2px dashed rgba(216, 180, 254, 0.75); animation: spin 6s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .ov-av.talk, .ov-av.deco::before { animation: none; } }
+  .ov-name { padding: 3px 10px; border-radius: 999px; background: rgba(10, 7, 16, 0.72); font-size: 0.82rem; }
+  .ov-live { margin-left: 4px; padding: 1px 6px; border-radius: 4px; background: #ed4245; font-size: 0.62rem; font-weight: 800; letter-spacing: 0.04em; }
+  .ov-note {
+    position: absolute; right: 16px; bottom: 16px; z-index: 1; width: 62%;
+    padding: 12px 14px; border-radius: 14px; background: rgba(10, 7, 16, 0.78);
+    border: 1px solid var(--glass-edge); font-size: 0.82rem;
+  }
+  .ov-note b { display: block; color: var(--lilac); font-size: 0.78rem; margin-bottom: 2px; }
+
+  section { padding: 64px 0; }
+  h2 { font-size: clamp(1.8rem, 3.4vw, 2.4rem); margin: 0 0 10px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); margin: 0 0 34px; max-width: 40em; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    padding: 22px; border-radius: var(--radius);
+    background: var(--glass); border: 1px solid var(--glass-edge);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    transition: transform 0.2s ease, border-color 0.2s ease;
+  }
+  .card:hover { transform: translateY(-3px); border-color: rgba(216, 180, 254, 0.3); }
+  .card h3 { margin: 10px 0 6px; font-size: 1.08rem; }
+  .card p { margin: 0; color: var(--muted); font-size: 0.95rem; }
+  .icon { width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center; background: linear-gradient(135deg, rgba(168, 85, 247, 0.35), rgba(109, 40, 217, 0.35)); font-size: 1.2rem; }
+
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; align-items: start; }
+  @media (max-width: 860px) { .split { grid-template-columns: 1fr; } }
+  .checks { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+  .checks li { padding-left: 30px; position: relative; color: var(--muted); }
+  .checks li b { color: var(--text); }
+  .checks li::before { content: "✦"; position: absolute; left: 4px; top: 0; color: var(--violet); }
+
+  ol.steps { counter-reset: s; list-style: none; padding: 0; margin: 0; display: grid; gap: 14px; }
+  ol.steps li { counter-increment: s; position: relative; padding: 16px 18px 16px 62px; border-radius: 14px; background: var(--glass); border: 1px solid var(--glass-edge); color: var(--muted); }
+  ol.steps li b { color: var(--text); }
+  ol.steps li::before { content: counter(s); position: absolute; left: 18px; top: 14px; width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; color: #fff; background: linear-gradient(135deg, var(--violet), var(--violet-deep)); }
+  code { font-family: "Cascadia Code", Consolas, monospace; font-size: 0.88em; background: rgba(216, 180, 254, 0.1); padding: 2px 6px; border-radius: 6px; color: var(--text); }
+
+  .warn { border-radius: var(--radius); padding: 20px 22px; background: rgba(237, 66, 69, 0.08); border: 1px solid rgba(237, 66, 69, 0.3); color: #f3c9ca; }
+  .warn b { color: #ffdede; }
+
+  footer { padding: 40px 0 56px; color: var(--faint); font-size: 0.9rem; border-top: 1px solid rgba(216, 180, 254, 0.08); }
+  footer .wrap { display: grid; gap: 10px; }
+  footer a { color: var(--muted); }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#"><img src="cruxy-256.png" alt="">Cruxy</a>
+    <ul>
+      <li><a href="#features">Features</a></li>
+      <li><a href="#overlay">Overlay</a></li>
+      <li><a href="#install">Install</a></li>
+      <li><a href="https://github.com/saifothelegend/Cruxy">GitHub</a></li>
+    </ul>
+  </div>
+</nav>
+
+<header class="wrap hero">
+  <div>
+    <div class="eyebrow">Native · Rust · Windows</div>
+    <h1>A Discord client, <span>light and see-through.</span></h1>
+    <p class="lead">Cruxy is a native Discord client written in Rust. One small program, no Electron and no browser inside, in a purple, black and transparent theme, with a game overlay, quests and plugins.</p>
+    <div class="cta">
+      <a class="btn btn-primary" href="https://github.com/saifothelegend/Cruxy/releases/latest/download/CruxySetup.exe">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+        Download for Windows
+      </a>
+      <a class="btn btn-ghost" href="https://github.com/saifothelegend/Cruxy">View on GitHub</a>
+    </div>
+    <div class="meta">Windows 10 and 11 · free · <a href="https://github.com/saifothelegend/Cruxy/releases">all releases</a></div>
+  </div>
+
+  <div class="scene" role="img" aria-label="Cruxy's game overlay over a game: who's in the call, who's talking, and a message notification">
+    <div class="ov">
+      <div class="ov-game"><i></i>Playing · 42m</div>
+      <div class="ov-row"><div class="ov-av talk deco" style="background:linear-gradient(135deg,#a855f7,#6d28d9)">N</div><span class="ov-name">Nova<span class="ov-live">LIVE</span></span></div>
+      <div class="ov-row"><div class="ov-av" style="background:linear-gradient(135deg,#22c55e,#15803d)">K</div><span class="ov-name">Kai</span></div>
+      <div class="ov-row"><div class="ov-av talk" style="background:linear-gradient(135deg,#f472b6,#be185d)">Z</div><span class="ov-name">Zed</span></div>
+      <div class="ov-row"><div class="ov-av" style="background:linear-gradient(135deg,#60a5fa,#1d4ed8)">Y</div><span class="ov-name">You</span></div>
+    </div>
+    <div class="ov-note"><b>#squad · Kai</b>ready for the next round?</div>
+  </div>
+</header>
+
+<section id="features">
+  <div class="wrap">
+    <h2>Everything you use, without the weight</h2>
+    <p class="sub">Voice, video, Go Live, DMs, threads, forums, stickers and emoji, drawn natively with OpenGL. It uses tens of megabytes of memory where a browser-based client uses hundreds.</p>
+    <div class="grid">
+      <div class="card"><div class="icon">⚡</div><h3>Native and light</h3><p>Rust and egui, one small program. It starts fast and idles quietly.</p></div>
+      <div class="card"><div class="icon">🔮</div><h3>Purple and see-through</h3><p>A purple, black and transparent theme with the Animations and Transparency plugins.</p></div>
+      <div class="card"><div class="icon">🖼️</div><h3>Wallpaper search</h3><p>Find a background and set it from inside the app.</p></div>
+      <div class="card"><div class="icon">🎮</div><h3>Game activity and quests</h3><p>Shows what you play, and counts quest progress while the game is really running. Finished quests are claimed in the app.</p></div>
+      <div class="card"><div class="icon">🔕</div><h3>Server Notifications</h3><p>Pick the servers you want to hear from. Cruxy mutes the rest for you.</p></div>
+      <div class="card"><div class="icon">🧩</div><h3>Plugins</h3><p>Message logger, silent typing, translate, text replace and more, inspired by Vencord and switched on in Settings.</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="overlay">
+  <div class="wrap split">
+    <div>
+      <h2>An overlay like Discord's</h2>
+      <p class="sub">Who's in your call, over your game. Set it up the way you like in Settings → Plugins → Game Overlay.</p>
+      <ul class="checks">
+        <li><b>Avatar decorations</b>, and <b>animated avatars that move while that person talks</b>.</li>
+        <li><b>A lock key</b> (Shift + ` by default, any combination you like) to unlock it, use its mute, deafen, camera, Go Live and leave buttons, and <b>drag it anywhere</b>.</li>
+        <li>Large or small avatars; names always, while speaking or never; everyone or only who's talking.</li>
+        <li>Text chat notifications in any corner, opacity and size.</li>
+      </ul>
+    </div>
+    <div>
+      <ul class="checks">
+        <li><b>Nothing is injected into your game.</b> The overlay is its own click-through window on top, so anti-cheat has nothing to see.</li>
+        <li><b>About 1% of one CPU core</b>: it only redraws when something in it changes.</li>
+        <li>Shows over windowed and borderless games (not exclusive full screen).</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="install">
+  <div class="wrap">
+    <h2>Install</h2>
+    <p class="sub">It installs for your Windows account only, with no administrator rights needed.</p>
+    <ol class="steps">
+      <li><b>Download</b> <a href="https://github.com/saifothelegend/Cruxy/releases/latest/download/CruxySetup.exe">CruxySetup.exe</a>.</li>
+      <li><b>Run it.</b> The installer isn't code-signed, so Windows SmartScreen may warn you: choose <b>More info → Run anyway</b>. Each release lists the file's SHA-256, which you can check with <code>Get-FileHash CruxySetup.exe</code>.</li>
+      <li><b>Log in</b> with your Discord account. Your login is kept in Windows Credential Manager and is only ever sent to Discord.</li>
+    </ol>
+    <p class="meta">Uninstall it from Windows Settings → Apps → Installed apps. Prefer to build it yourself? The <a href="https://github.com/saifothelegend/Cruxy#%EF%B8%8F-build-from-source">README</a> shows how.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <div class="warn"><b>Unofficial.</b> Cruxy is not made, endorsed or supported by Discord. Third-party clients are against Discord's Terms of Service and could get your account flagged. Use it at your own risk.</div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div>Cruxy is a custom build of <a href="https://github.com/VRonGitHub/RustCord">RustCord</a> by VRonGitHub. Thanks for the native client it's built on.</div>
+    <div>Free for noncommercial use under the <a href="https://github.com/saifothelegend/Cruxy/blob/main/LICENSE">PolyForm Noncommercial License 1.0.0</a>. Required Notice: Copyright (c) 2026 VRonGitHub (https://github.com/VRonGitHub/RustCord).</div>
+    <div>Not affiliated with Discord Inc. Discord's name and logo belong to Discord Inc.</div>
+  </div>
+</footer>
+
+</body>
+</html>
