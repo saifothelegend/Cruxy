@@ -53,7 +53,7 @@ pub fn decode_ogg_opus(bytes: &[u8]) -> Option<(u16, Vec<f32>)> {
 }
 
 /// The packets of the first logical stream in an Ogg file.
-fn ogg_packets(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn ogg_packets(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut packets = Vec::new();
     let mut current = Vec::new();
     let mut pos = 0usize;

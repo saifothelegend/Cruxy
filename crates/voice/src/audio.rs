@@ -623,7 +623,7 @@ impl Streams {
     }
 }
 /// A device chosen in settings, if it is plugged in (and of the right direction).
-fn chosen_device(host: &cpal::Host, id: &str, input: bool) -> Option<cpal::Device> {
+pub(crate) fn chosen_device(host: &cpal::Host, id: &str, input: bool) -> Option<cpal::Device> {
     let id: cpal::DeviceId = id.parse().ok()?;
     host.device_by_id(&id).filter(|device| {
         if input {
@@ -775,7 +775,7 @@ fn open_input_on(
     );
     Ok((stream, input_read, input_id))
 }
-fn input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, &'static str> {
+pub(crate) fn input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, &'static str> {
     let supported: Vec<_> = device
         .supported_input_configs()
         .map_err(|_| "Microphone formats are unavailable")?
@@ -852,7 +852,7 @@ fn supported_format(format: cpal::SampleFormat) -> bool {
             | cpal::SampleFormat::U16
     )
 }
-fn is_fatal_error(error: &cpal::Error) -> bool {
+pub(crate) fn is_fatal_error(error: &cpal::Error) -> bool {
     !matches!(
         error.kind(),
         cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged
@@ -944,7 +944,7 @@ where
         })
 }
 /// Finite samples clipped to [-1, 1]; invalid PCM becomes silence.
-fn sanitize(sample: f32) -> f32 {
+pub(crate) fn sanitize(sample: f32) -> f32 {
     if sample.is_finite() {
         sample.clamp(-1.0, 1.0)
     } else {

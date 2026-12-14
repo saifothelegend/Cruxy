@@ -61,6 +61,7 @@ pub mod leaving;
 pub mod spotify_player;
 pub mod app_directory;
 pub mod voice_notice;
+mod voice_note;
 
 use crate::app::{Cruxy, Screen};
 use crate::style::{color_for, icon, icon_font, Theme};

@@ -1058,6 +1058,9 @@ impl Cruxy {
                 Ok(Some(Ok(f))) => {
                     self.compose.frecency = Some(f);
                     self.replay_pending_emoji();
+                    if let Some(gif) = self.compose.fav_queued.take() {
+                        self.toggle_favorite_gif(gif);
+                    }
                 }
                 Ok(_) => log::warn!("frecency settings: couldn't decode"),
                 Err(e) => log::warn!("frecency settings: {e}"),
@@ -1095,13 +1098,47 @@ impl Cruxy {
     }
 
     /// The star on a GIF: favourite it, or unfavourite it.
-    fn toggle_favorite_gif(&mut self, gif: FavoriteGif) {
+    pub(crate) fn toggle_favorite_gif(&mut self, gif: FavoriteGif) {
+        if self.demo {
+            self.toast(crate::i18n::tr("Needs a real account (this is the demo)."), false);
+            return;
+        }
         if self.api_busy("expr:fav") {
             return;
         }
-        let Some(f) = self.compose.frecency.as_ref() else { return };
+        let Some(f) = self.compose.frecency.as_ref() else {
+            // Not loaded yet: do it once they are.
+            self.compose.fav_queued = Some(gif);
+            self.want_frecency();
+            return;
+        };
         let add = !f.is_favorite_gif(&gif.url);
         self.send_favorite(gif, add, false);
+    }
+
+    /// Discord's star on a GIF in a message, drawn while the GIF is hovered.
+    /// True when the pointer is on the star: the GIF's click then favourites
+    /// (or unfavourites) it instead of opening the viewer.
+    pub(crate) fn chat_gif_star(&self, ui: &Ui, rect: Rect, hovered: bool, gif: &FavoriteGif, actions: &mut Vec<super::chat::UiAction>) -> bool {
+        if !hovered || rect.width() < 60.0 || rect.height() < 44.0 {
+            return false;
+        }
+        let favs = self.compose.frecency.as_ref();
+        if favs.is_none() {
+            actions.push(super::chat::UiAction::LoadFavourites);
+        }
+        let fav = favs.is_some_and(|f| f.is_favorite_gif(&gif.url));
+        let sr = Rect::from_min_size(pos2(rect.right() - 34.0, rect.top() + 6.0), vec2(28.0, 28.0));
+        let on_star = ui.rect_contains_pointer(sr);
+        let p = ui.painter_at(rect);
+        p.rect_filled(sr, 6.0, Color32::from_black_alpha(if on_star { 210 } else { 150 }));
+        let (glyph, c) = if fav { (GLYPH_STAR_FILLED, GOLD) } else { (GLYPH_STAR, if on_star { GOLD } else { Color32::WHITE }) };
+        p.text(sr.center(), Align2::CENTER_CENTER, glyph, icon_font(15.0), c);
+        if on_star {
+            let tip = if fav { "Remove from Favourites" } else { "Add to Favourites" };
+            egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), ui.id().with(("gif_star_tip", &gif.url)), |ui| ui.label(crate::i18n::tr(tip)));
+        }
+        on_star
     }
 
     /// PATCH settings-proto 2 with just the favourite GIFs field (every

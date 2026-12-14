@@ -759,7 +759,13 @@ impl Http {
 
     /// Send a message whose files go to Discord's storage first.
     async fn send_with_stored_files(&self, path: &str, mut payload: Value, msg: &OutgoingMessage) -> Result<Message> {
-        payload["attachments"] = Value::Array(self.store_files(msg.channel_id, &msg.uploads).await?);
+        let mut attachments = self.store_files(msg.channel_id, &msg.uploads).await?;
+        // A voice message: its one file says how long it is and how it looks.
+        if let (Some((secs, waveform)), Some(a)) = (&msg.voice, attachments.first_mut()) {
+            a["duration_secs"] = json!(secs);
+            a["waveform"] = json!(waveform);
+        }
+        payload["attachments"] = Value::Array(attachments);
         Ok(serde_json::from_value(self.request(Method::POST, path, Some(payload)).await?)?)
     }
 

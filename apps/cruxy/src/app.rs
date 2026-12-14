@@ -3298,6 +3298,59 @@ impl Cruxy {
         self.backend.send(Command::Send(out));
     }
 
+    /// Send a recorded voice message, the way Discord's apps do: one
+    /// `voice-message.ogg` with its length and waveform, no text, and the
+    /// IS_VOICE_MESSAGE flag (Discord then shows it as a voice message).
+    pub fn send_voice_note(&mut self, channel: Id, note: voice::VoiceNote) {
+        use base64::Engine as _;
+        let Some(me) = self.store.me.clone() else { return };
+        if self.new_since.is_some_and(|n| n.channel == channel) {
+            self.new_since = None;
+        }
+        let until = self.ctx.input(|i| i.time) + 1.0;
+        self.ctx.data_mut(|d| d.insert_temp(egui::Id::new(("sent_to_bottom", channel.0)), until));
+        self.scroll_marks.borrow_mut().remove(&channel);
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x800);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xFFF;
+        let nonce = Id(Id::from_timestamp_ms(now_ms()).0 | n);
+        let guild_id = self.store.channels.get(&channel).and_then(|c| c.guild_id);
+        let reply = self.reply.take().filter(|r| r.channel == channel);
+        const IS_VOICE_MESSAGE: u64 = 1 << 13;
+        let out = OutgoingMessage {
+            channel_id: channel,
+            nonce: nonce.to_string(),
+            flags: IS_VOICE_MESSAGE,
+            message_reference: reply.as_ref().map(|r| MessageReference { kind: 0, message_id: r.msg, channel_id: channel, guild_id }),
+            allowed_mentions: reply.as_ref().filter(|r| !r.mention).map(|_| AllowedMentions {
+                parse: vec!["users".into(), "roles".into(), "everyone".into()],
+                replied_user: false,
+            }),
+            uploads: vec![discord::model::Upload {
+                filename: "voice-message.ogg".into(),
+                data: discord::model::UploadData::Memory(std::sync::Arc::from(note.ogg)),
+            }],
+            voice: Some(((note.duration_secs * 100.0).round() / 100.0, base64::engine::general_purpose::STANDARD.encode(&note.waveform))),
+            ..Default::default()
+        };
+        let referenced = reply.as_ref().and_then(|r| self.store.message(channel, r.msg).cloned()).map(Box::new);
+        let after = self.store.messages.get(&channel).and_then(|cm| cm.list.last()).map_or(nonce, |m| Id(m.id.0 + 1));
+        let local = Message {
+            id: nonce.max(after),
+            channel_id: channel,
+            guild_id,
+            author: me,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            nonce: Some(Value::String(out.nonce.clone())),
+            kind: if referenced.is_some() { 19 } else { 0 },
+            referenced_message: referenced,
+            meta: LocalMeta { pending: true, uploading: 1, ..Default::default() },
+            ..Default::default()
+        };
+        self.store.insert_message(local);
+        self.last_typing_sent = None;
+        self.backend.send(Command::Send(out));
+    }
+
     pub fn maybe_send_typing(&mut self, channel: Id) {
         let fresh = self
             .last_typing_sent

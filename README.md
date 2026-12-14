@@ -40,6 +40,11 @@ Purple, black and see-through, with a game overlay, quests and plugins. No Elect
     full screen), and costs about 1 % of one CPU core.
 - **Game activity** from the games you run, and **quests**: progress is reported while the
   game is really running, and finished quests can be claimed in the app.
+- **Voice messages**: record one with the mic button in the message box and it's sent as a
+  real Discord voice message (Ogg Opus with its waveform, like the phone apps). Voice messages
+  in chat play with a waveform you can click to skip around, and 1×, 1.5× or 2× speed.
+- **Favourite GIFs from chat**: hover a GIF in any message and click its star to add it to (or
+  remove it from) your Discord favourites, as in Discord.
 - **Server Notifications** plugin: pick the servers you want notifications from and the rest
   are muted for you.
 - **Plugins** inspired by Vencord: message logger, silent typing, translate, text replace and

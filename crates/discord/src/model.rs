@@ -119,6 +119,7 @@ pub mod permissions {
     pub const VIEW_CHANNEL: u64 = 1 << 10;
     pub const SEND_MESSAGES: u64 = 1 << 11;
     pub const ATTACH_FILES: u64 = 1 << 15;
+    pub const SEND_VOICE_MESSAGES: u64 = 1 << 46;
     pub const USE_EXTERNAL_EMOJIS: u64 = 1 << 18;
     pub const MUTE_MEMBERS: u64 = 1 << 22;
     pub const DEAFEN_MEMBERS: u64 = 1 << 23;
@@ -1197,9 +1198,20 @@ pub struct Attachment {
     /// The picture's description (alt text), when its sender wrote one.
     #[serde(default)]
     pub description: Option<String>,
+    /// A voice message's length, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
+    /// A voice message's waveform: base64 of up to 256 loudness bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waveform: Option<String>,
 }
 
 impl Attachment {
+    /// A voice message (recorded on a phone, or in Cruxy), not a music file.
+    pub fn is_voice_message(&self) -> bool {
+        self.waveform.is_some() && self.duration_secs.is_some()
+    }
+
     pub fn is_image(&self) -> bool {
         match &self.content_type {
             Some(ct) => ct.starts_with("image/"),
@@ -1750,6 +1762,10 @@ pub struct OutgoingMessage {
     pub allowed_mentions: Option<AllowedMentions>,
     #[serde(skip)]
     pub uploads: Vec<Upload>,
+    /// A voice message's (duration in seconds, base64 waveform): sent with
+    /// the one upload, a `voice-message.ogg`, and the IS_VOICE_MESSAGE flag.
+    #[serde(skip)]
+    pub voice: Option<(f32, String)>,
     /// The answer to a captcha Discord demanded for this message, solved by the person.
     #[serde(skip)]
     pub captcha: Option<CaptchaAnswer>,

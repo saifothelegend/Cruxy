@@ -39,6 +39,10 @@ pub enum UiAction {
     MemberMenu { guild: Id, user: Box<User>, pos: Pos2 },
     /// Open an image / GIF in the in-app viewer.
     View(crate::features::MediaView),
+    /// The star on a GIF in a message: favourite it, or unfavourite it.
+    FavouriteGif(discord::settings_proto::FavoriteGif),
+    /// A GIF in a message is hovered and the favourites aren't loaded yet.
+    LoadFavourites,
     /// A server tag was clicked: show that server's card.
     OpenTag { guild: Id, pos: Pos2 },
     /// A sticker in a message was clicked: its popout (pack or server).
@@ -46,6 +50,8 @@ pub enum UiAction {
     AudioToggle(String),
     AudioSeek(String, f32),
     AudioMute,
+    /// A voice message's speed button: 1× → 1.5× → 2×.
+    AudioSpeed,
     /// Play / pause the inline video at this URL (starting it if needed).
     VideoToggle(String),
     VideoSeek(String, f32),
@@ -1279,6 +1285,7 @@ impl Cruxy {
             UiAction::AudioToggle(url) => self.audio_toggle(&url),
             UiAction::AudioSeek(url, f) => self.audio.seek(&url, f),
             UiAction::AudioMute => self.audio.toggle_mute(),
+            UiAction::AudioSpeed => self.audio.cycle_speed(),
             UiAction::VideoToggle(url) => match self.video_player.as_mut().filter(|p| p.url == url) {
                 Some(p) => p.toggle(),
                 None => {
@@ -1368,6 +1375,8 @@ impl Cruxy {
                 }
             }
             UiAction::View(v) => self.viewer = Some(v),
+            UiAction::FavouriteGif(g) => self.toggle_favorite_gif(g),
+            UiAction::LoadFavourites => self.want_frecency(),
             UiAction::OpenTag { guild, pos } => self.open_tag_popout(guild, pos),
             UiAction::OpenSticker { sticker, channel, message, anchor } => self.open_sticker_popout(sticker, channel, message, anchor),
         }
@@ -2285,6 +2294,8 @@ impl Cruxy {
                 let (w, h) = fit(a.width.unwrap_or(550) as f32, a.height.unwrap_or(350) as f32, max_w, 350.0);
                 let poster = format!("{proxy}{}format=webp&width={}&height={}", if proxy.contains('?') { '&' } else { '?' }, w as u32, h as u32);
                 self.video_box(ui, &a.url, Some(&poster), vec2(w.max(150.0), h.max(80.0)), 8.0, actions);
+            } else if a.is_voice_message() {
+                self.voice_message_card(ui, a, actions);
             } else if crate::audio::is_audio(&a.filename, a.content_type.as_deref()) {
                 self.audio_card(ui, a, actions);
             } else if a.is_image() {
@@ -2310,7 +2321,21 @@ impl Cruxy {
                     ui.painter().text(chip.center(), Align2::CENTER_CENTER, "ALT", FontId::new(12.0, egui::FontFamily::Name(crate::style::BOLD.into())), Color32::WHITE);
                     ui.interact(chip, egui::Id::new(("alt", a.id)), Sense::hover()).on_hover_text(alt);
                 }
-                if r.clicked() {
+                // An uploaded GIF: the star favourites it. Keyed by the file's
+                // link without Discord's expiring signature, so it still
+                // matches once the link is re-signed.
+                let fav = (is_gif && !base.starts_with("bytes://")).then(|| discord::settings_proto::FavoriteGif {
+                    url: a.url.split('?').next().unwrap_or(&a.url).to_string(),
+                    format: 1,
+                    src: base.clone(),
+                    width: a.width.unwrap_or(w as u32),
+                    height: a.height.unwrap_or(h as u32),
+                    order: 0,
+                });
+                let on_star = fav.as_ref().is_some_and(|f| self.chat_gif_star(ui, r.rect, r.hovered(), f, actions));
+                if let (true, true, Some(f)) = (r.clicked(), on_star, fav) {
+                    actions.push(UiAction::FavouriteGif(f));
+                } else if r.clicked() {
                     // Open in the viewer, at a size that fits a big window.
                     let natural = (a.width.unwrap_or(1200) as f32, a.height.unwrap_or(800) as f32);
                     let (vw, vh) = fit(natural.0, natural.1, 1600.0, 1000.0);
@@ -3884,6 +3909,14 @@ impl Cruxy {
         self.command_bar(ui, ch);
         self.schedule_bar(ui, ch);
 
+        // Recording a voice message: its bar stands in for the message box.
+        if self.voice_note_bar(ui, ch) {
+            if cancel_reply {
+                self.reply = None;
+            }
+            return;
+        }
+
         let id = egui::Id::new(("composer", ch.0));
         if std::mem::take(&mut self.compose.focus_composer) {
             ui.memory_mut(|m| m.request_focus(id));
@@ -3973,6 +4006,9 @@ impl Cruxy {
         let has_uploads = self.uploads.get(&ch).is_some_and(|u| !u.is_empty());
         let (mut plus, mut emoji_at, mut remove, mut gif_at) = (None, None, None, None);
         let (mut gift, mut sticker_at) = (false, None);
+        // The mic button (voice messages), where they may be sent.
+        let voice_ok = self.voice_notes_allowed(ch);
+        let mut record = false;
         // The GIF / sticker / emoji buttons (clicks there toggle the picker).
         let mut expr_buttons = Rect::NOTHING;
         let mut typed_colon: Option<usize> = None;
@@ -4029,7 +4065,7 @@ impl Cruxy {
 
                     // Gift, GIF, sticker, emoji and Apps sit on the right: 32 px
                     // buttons 8 px apart, 12 px from the edge.
-                    let buttons = if condensed { 3.0 } else { 5.0 } + if self.prefs.send_button { 1.0 } else { 0.0 };
+                    let buttons = if condensed { 3.0 } else { 5.0 } + if self.prefs.send_button { 1.0 } else { 0.0 } + if voice_ok { 1.0 } else { 0.0 };
                     let w = (ui.available_width() - (buttons * 40.0 + 12.0)).max(60.0);
                     // Emoji show as pictures while you type, like Discord: the
                     // layouter leaves a gap for each and the images go on top.
@@ -4158,8 +4194,16 @@ impl Cruxy {
                         (r, b.on_hover_cursor(egui::CursorIcon::PointingHand))
                     };
 
+                    // Mic button: record a voice message.
+                    if voice_ok {
+                        let (r, b) = button(ui, true);
+                        let c = if b.hovered() { t.interactive_hover } else { t.interactive_normal };
+                        ui.painter().text(r.center(), Align2::CENTER_CENTER, icon::MIC, icon_font(19.0), c);
+                        record = b.on_hover_text(crate::i18n::tr("Record a voice message")).clicked();
+                    }
+
                     // Gift button: a gift box (opens Nitro gifting).
-                    let (r, b) = button(ui, true);
+                    let (r, b) = button(ui, !voice_ok);
                     let c = if b.hovered() { t.interactive_hover } else { t.interactive_normal };
                     super::compose_tools::paint_gift(ui.painter(), r.center(), c);
                     gift = b.on_hover_text(crate::i18n::tr("Send a gift")).clicked();
@@ -4290,6 +4334,9 @@ impl Cruxy {
         }
         if gift {
             self.open_store_page(crate::features::StorePage::Nitro);
+        }
+        if record {
+            self.start_voice_note(ch);
         }
         // GIF / sticker / emoji: one expression picker over the composer's
         // right edge, on that tab (again on the open tab closes it).

@@ -129,8 +129,8 @@
   section { padding: 64px 0; }
   h2 { font-size: clamp(1.8rem, 3.4vw, 2.4rem); margin: 0 0 10px; letter-spacing: -0.01em; }
   .sub { color: var(--muted); margin: 0 0 34px; max-width: 40em; }
-  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
-  @media (max-width: 860px) { .grid { grid-template-columns: 1fr 1fr; } }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+  @media (max-width: 1000px) { .grid { grid-template-columns: 1fr 1fr; } }
   @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
   .card {
     padding: 22px; border-radius: var(--radius);
@@ -215,6 +215,8 @@
       <div class="card"><div class="icon">🖼️</div><h3>Wallpaper search</h3><p>Find a background and set it from inside the app.</p></div>
       <div class="card"><div class="icon">🎮</div><h3>Game activity and quests</h3><p>Shows what you play, and counts quest progress while the game is really running. Finished quests are claimed in the app.</p></div>
       <div class="card"><div class="icon">🔕</div><h3>Server Notifications</h3><p>Pick the servers you want to hear from. Cruxy mutes the rest for you.</p></div>
+      <div class="card"><div class="icon">🎙️</div><h3>Voice messages</h3><p>Record from the mic button and send a real Discord voice message. Play them back with a waveform and 1.5× or 2× speed.</p></div>
+      <div class="card"><div class="icon">⭐</div><h3>Favourite GIFs from chat</h3><p>Hover a GIF someone sent and click the star to keep it in your favourites.</p></div>
       <div class="card"><div class="icon">🧩</div><h3>Plugins</h3><p>Message logger, silent typing, translate, text replace and more, inspired by Vencord and switched on in Settings.</p></div>
     </div>
   </div>

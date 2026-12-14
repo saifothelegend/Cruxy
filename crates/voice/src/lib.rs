@@ -37,6 +37,7 @@
 mod activity;
 mod agc;
 mod audio;
+mod voice_note;
 mod ogg_opus;
 mod capture;
 mod crypto;
@@ -83,6 +84,7 @@ use zeroize::Zeroizing;
 
 pub use audio::call_input_level_db;
 pub use ogg_opus::decode_ogg_opus;
+pub use voice_note::{encode_note, NoteRecorder, OpusReader, VoiceNote, MAX_NOTE};
 pub(crate) use presentation::{PlaybackFrame, Presentation};
 pub use settings::{
     AudioDevice, AudioDevices, AudioSettings, MicTest, audio_devices, audio_settings,

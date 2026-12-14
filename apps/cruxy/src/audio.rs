@@ -68,6 +68,8 @@ pub struct AudioPlayer {
     /// URL Cruxy is downloading in order to play it.
     pub waiting_for: Option<String>,
     pub muted: bool,
+    /// Voice messages' playback speed (1, 1.5 or 2; 0 until first set).
+    pub speed: f32,
     /// Discord's own sounds by their name in Discord's client ("user_join"…),
     /// downloaded from Discord once and kept in the cache folder.
     cue_sounds: HashMap<&'static str, Arc<[u8]>>,
@@ -243,12 +245,26 @@ impl AudioPlayer {
 
         let output = self.output.as_ref().expect("output initialised");
 
-        let decoder = decode(bytes).map_err(|e| crate::i18n::trf("Can't play this file: {e}", &[("e", &e)]))?;
-        let duration = decoder.total_duration();
-
         let sink = Sink::connect_new(output.mixer());
         sink.set_volume(if self.muted { 0.0 } else { 1.0 });
-        sink.append(decoder);
+        let duration = match decode(bytes.clone()) {
+            Ok(decoder) => {
+                let d = decoder.total_duration();
+                sink.append(decoder);
+                d
+            }
+            // Ogg Opus (voice messages; rodio has no Opus): decoded a packet
+            // at a time with the calls' libopus as it plays.
+            Err(e) => {
+                let src = OpusSource::open(&bytes).ok_or_else(|| crate::i18n::trf("Can't play this file: {e}", &[("e", &e)]))?;
+                let d = src.total_duration();
+                sink.append(src);
+                d
+            }
+        };
+        if is_voice_message_url(url) {
+            sink.set_speed(self.voice_speed());
+        }
         sink.play(); // force start - connect_new can leave it paused on first open
 
         self.current = Some(Playing {
@@ -321,6 +337,22 @@ impl AudioPlayer {
                 let _ = p.sink.try_seek(d.mul_f32(fraction));
             }
         }
+    }
+
+    /// Discord's voice message speeds: 1× → 1.5× → 2× → 1×.
+    pub fn cycle_speed(&mut self) {
+        self.speed = match self.voice_speed() {
+            s if s < 1.25 => 1.5,
+            s if s < 1.75 => 2.0,
+            _ => 1.0,
+        };
+        if let Some(p) = self.current.as_ref().filter(|p| is_voice_message_url(&p.url)) {
+            p.sink.set_speed(self.speed);
+        }
+    }
+
+    pub fn voice_speed(&self) -> f32 {
+        if self.speed > 0.0 { self.speed } else { 1.0 }
     }
 
     pub fn toggle_mute(&mut self) {
@@ -451,6 +483,62 @@ impl AudioPlayer {
     }
 }
 
+/// Discord names every voice message's file `voice-message.ogg`.
+pub fn is_voice_message_url(url: &str) -> bool {
+    url.split(['?', '#']).next().unwrap_or(url).ends_with("/voice-message.ogg")
+}
+
+/// A voice message (Ogg Opus) for rodio, decoded a packet at a time.
+struct OpusSource {
+    reader: voice::OpusReader,
+    buf: Vec<f32>,
+    pos: usize,
+    channels: rodio::ChannelCount,
+    duration: Duration,
+}
+
+impl OpusSource {
+    fn open(bytes: &[u8]) -> Option<Self> {
+        let reader = voice::OpusReader::open(bytes)?;
+        Some(Self { channels: std::num::NonZero::new(reader.channels())?, duration: reader.duration(), reader, buf: Vec::new(), pos: 0 })
+    }
+}
+
+impl Iterator for OpusSource {
+    type Item = rodio::Sample;
+    fn next(&mut self) -> Option<rodio::Sample> {
+        if self.pos >= self.buf.len() {
+            if !self.reader.next_chunk(&mut self.buf) {
+                return None;
+            }
+            self.pos = 0;
+        }
+        self.pos += 1;
+        Some(self.buf[self.pos - 1] as rodio::Sample)
+    }
+}
+
+impl Source for OpusSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        self.channels
+    }
+    fn sample_rate(&self) -> rodio::SampleRate {
+        std::num::NonZero::new(48_000).expect("non-zero")
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        Some(self.duration)
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.reader.seek(pos);
+        self.buf.clear();
+        self.pos = 0;
+        Ok(())
+    }
+}
+
 pub fn fmt_time(d: Duration) -> String {
     let s = d.as_secs();
     format!("{}:{:02}", s / 60, s % 60)
@@ -459,6 +547,25 @@ pub fn fmt_time(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_messages_play_through_the_opus_source() {
+        let pcm: Vec<f32> = (0..48_000 * 3).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.4).collect();
+        let note = voice::encode_note(&pcm).expect("encodes");
+        // rodio's own decoders can't (no Opus): the fallback is what plays it.
+        let bytes: Arc<[u8]> = Arc::from(note.ogg.clone());
+        assert!(decode(bytes.clone()).is_err() || decode(bytes).unwrap().count() == 0);
+        let mut src = OpusSource::open(&note.ogg).expect("opens");
+        assert_eq!(src.channels().get(), 1);
+        assert_eq!(src.sample_rate().get(), 48_000);
+        let total = src.total_duration().unwrap();
+        assert!((total.as_secs_f32() - 3.0).abs() < 0.05, "{total:?}");
+        src.try_seek(Duration::from_secs(2)).unwrap();
+        let rest = src.by_ref().count();
+        assert!((rest as i64 - 48_000).abs() < 1_000, "{rest}");
+        assert!(is_voice_message_url("https://cdn.discordapp.com/attachments/1/2/voice-message.ogg?ex=1&is=2"));
+        assert!(!is_voice_message_url("https://cdn.discordapp.com/attachments/1/2/song.ogg"));
+    }
 
     #[test]
     fn every_sound_is_one_of_discords_files() {

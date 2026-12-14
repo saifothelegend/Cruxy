@@ -16,6 +16,7 @@ use super::chat::{fit, spoiler_colors, UiAction};
 use crate::app::Cruxy;
 use crate::style::{icon, icon_font, overlay};
 use discord::model::{Component, Embed, EmbedMedia, Message, ReactionEmoji};
+use discord::settings_proto::FavoriteGif;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Frame, Margin, Rect, Response, RichText, Rounding, Sense, Stroke, Ui, Vec2};
 
 /// Discord's `.gridContainer` limit; the card adds its 4 + 1 px borders.
@@ -395,7 +396,13 @@ impl Cruxy {
             };
             let r = ui.add(egui::Image::new(url).fit_to_exact_size(vec2(w, h)).rounding(8.0).sense(Sense::click()));
             super::note_media(ui, &r, &e.gif_url().unwrap_or_else(|| still.clone()), e.url.as_deref().unwrap_or(&media.url));
+            let fav = gifv_favourite(e, media);
+            let on_star = self.chat_gif_star(ui, r.rect, r.hovered(), &fav, actions);
             if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                if on_star {
+                    actions.push(UiAction::FavouriteGif(fav));
+                    return;
+                }
                 let image = e.gif_url().unwrap_or_else(|| still.clone());
                 let link = e.url.clone().unwrap_or_else(|| media.url.clone());
                 actions.push(UiAction::View(crate::features::MediaView { image, video, link, size: Some((dw, dh)) }));
@@ -417,7 +424,21 @@ impl Cruxy {
         let shown = media_sized(ui, img, w, h);
         let r = super::media_image(ui, super::anim(&shown), vec2(w, h), rounding, img.placeholder.as_deref());
         super::note_media(ui, &r, &url, &img.url);
+        // A GIF linked on its own: favourite it like one from the picker.
+        let fav = is_gif_path(&img.url).then(|| FavoriteGif {
+            url: img.url.clone(),
+            format: 1,
+            src: img.proxy_url.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| img.url.clone()),
+            width: img.width.unwrap_or(dw as u32),
+            height: img.height.unwrap_or(dh as u32),
+            order: 0,
+        });
+        let on_star = fav.as_ref().is_some_and(|f| self.chat_gif_star(ui, r.rect, r.hovered(), f, actions));
         if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            if let (true, Some(f)) = (on_star, fav) {
+                actions.push(UiAction::FavouriteGif(f));
+                return;
+            }
             actions.push(UiAction::View(crate::features::MediaView { image: url, video: None, link: img.url.clone(), size: Some((dw, dh)) }));
         }
     }
@@ -1384,4 +1405,26 @@ fn component_button(ui: &mut Ui, m: &Message, c: &Component, waiting: Option<boo
         custom_id: c.custom_id.clone().unwrap_or_default(),
         values: None,
     })
+}
+
+/// Does this link's path end in `.gif`?
+pub(super) fn is_gif_path(url: &str) -> bool {
+    url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase().ends_with(".gif")
+}
+
+/// A GIF embed (Tenor, Giphy…) as a favourite: the page link, and the clip
+/// it plays, like the GIF picker's own results.
+fn gifv_favourite(e: &Embed, media: &EmbedMedia) -> FavoriteGif {
+    let (src, format, w, h) = match e.video.as_ref().filter(|v| !v.url.is_empty()) {
+        Some(v) => (v.url.clone(), 2, v.width, v.height),
+        None => (media.url.clone(), 1, media.width, media.height),
+    };
+    FavoriteGif {
+        url: e.url.clone().filter(|u| !u.is_empty()).unwrap_or_else(|| src.clone()),
+        format,
+        src,
+        width: w.or(media.width).unwrap_or(0),
+        height: h.or(media.height).unwrap_or(0),
+        order: 0,
+    }
 }

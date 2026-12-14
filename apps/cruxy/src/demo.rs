@@ -398,6 +398,21 @@ fn message(id: u64, channel: u64, author: u64, content: &str) -> Value {
         }]);
         return v;
     }
+    if content == "[[voice]]" {
+        // A voice message (a short synthesized chime, made once).
+        use base64::Engine as _;
+        let mut v = message(id, channel, author, "");
+        v["flags"] = json!(1 << 13);
+        if let Some(note) = demo_voice_note() {
+            v["attachments"] = json!([{
+                "id": "903", "filename": "voice-message.ogg", "size": note.ogg.len(),
+                "url": DEMO_VOICE_URL, "proxy_url": DEMO_VOICE_URL, "content_type": "audio/ogg",
+                "duration_secs": note.duration_secs,
+                "waveform": base64::engine::general_purpose::STANDARD.encode(&note.waveform),
+            }]);
+        }
+        return v;
+    }
     if let Some(rest) = content.strip_prefix("[[img]]") {
         let mut v = message(id, channel, author, rest.trim());
         v["attachments"] = json!([{
@@ -606,6 +621,7 @@ fn script(channel: u64) -> &'static [(u64, &'static str)] {
             (CLIPPY, "[[gifv]]"),
             (BOT, "[[token]]"),
             (CORRO, "[[sticker:823974530686648440:3:Screaming]]"),
+            (FERRIS, "[[voice]]"),
         ],
         C_PLUGINS => &[
             (CORRO, "# Writing a Cruxy plugin"),
@@ -868,6 +884,10 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                     em.emit(Event::Messages { channel, before, result: Ok(msgs) });
                 });
             }
+            Command::FetchBytes(url) if url == DEMO_VOICE_URL => {
+                let result = demo_voice_note().map(|n| Arc::<[u8]>::from(n.ogg.clone())).ok_or_else(|| "file not found".to_string());
+                em.emit(Event::Bytes { url, result });
+            }
             Command::FetchBytes(url) => {
                 let result = state
                     .files
@@ -925,15 +945,25 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                                 .with_guessed_format()
                                 .ok()
                                 .and_then(|r| r.into_dimensions().ok());
-                            json!({
+                            let mut a = json!({
                                 "id": i.to_string(), "filename": u.filename, "size": bytes.len(),
                                 "url": uri, "proxy_url": uri,
                                 "content_type": dims.map(|_| "image/png"),
                                 "width": dims.map(|d| d.0), "height": dims.map(|d| d.1),
-                            })
+                            });
+                            // A voice message: its length and waveform, as Discord echoes them.
+                            if let (0, Some((secs, wave))) = (i, &out.voice) {
+                                a["content_type"] = json!("audio/ogg");
+                                a["duration_secs"] = json!(secs);
+                                a["waveform"] = json!(wave);
+                            }
+                            a
                         })
                         .collect();
                     v["attachments"] = Value::Array(attachments);
+                    if out.flags != 0 {
+                        v["flags"] = json!(out.flags);
+                    }
                     state.remember(&v);
                     dispatch(&em, "MESSAGE_CREATE", v);
                     sleep(Duration::from_millis(1500)).await;
@@ -1198,4 +1228,28 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
             | Command::AckManual { .. } => {}
         }
     }
+}
+
+/// The demo's voice message: where it's served from, and the note itself.
+const DEMO_VOICE_URL: &str = "bytes://demo-voice/voice-message.ogg";
+
+fn demo_voice_note() -> Option<&'static voice::VoiceNote> {
+    static NOTE: std::sync::OnceLock<Option<voice::VoiceNote>> = std::sync::OnceLock::new();
+    NOTE.get_or_init(|| {
+        // A little four-note chime with a soft attack and decay, so the
+        // waveform has some shape.
+        let notes = [523.25f32, 659.25, 783.99, 1046.5, 783.99, 659.25];
+        let mut pcm = Vec::with_capacity(48_000 * 4);
+        for (k, f) in notes.iter().enumerate() {
+            let len = if k == notes.len() - 1 { 24_000 } else { 30_000 };
+            for i in 0..len {
+                let t = i as f32 / 48_000.0;
+                let env = (t * 40.0).min(1.0) * (-t * 3.5).exp();
+                let s = (t * f * std::f32::consts::TAU).sin() * 0.6 + (t * f * 2.0 * std::f32::consts::TAU).sin() * 0.15;
+                pcm.push(s * env * 0.5);
+            }
+        }
+        voice::encode_note(&pcm)
+    })
+    .as_ref()
 }
