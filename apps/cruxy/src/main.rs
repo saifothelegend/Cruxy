@@ -2,11 +2,11 @@
 
 mod accounts;
 mod app;
+mod app_icon;
 mod cache;
 mod clipboard;
 mod i18n;
 mod quest_video;
-mod registry;
 mod rpc;
 mod games;
 mod quest_play;
@@ -61,8 +61,17 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: memprof::Prof = memprof::Prof;
 
-/// Window / taskbar icon: the Cruxy logo (the .exe gets it from cruxy.rc).
-fn app_icon() -> egui::IconData {
+/// Window / taskbar icon: the custom app icon if one is picked
+/// (src/app_icon.rs), else the Cruxy logo (the .exe gets it from cruxy.rc).
+/// eframe sets this one again once the window is up, so it has to be the
+/// picked icon from the start.
+fn window_icon() -> egui::IconData {
+    let dir = paths::config_dir();
+    if features::has_app_icon(dir.as_deref()) {
+        if let Some(rgba) = dir.as_deref().and_then(app_icon::load) {
+            return egui::IconData { rgba, width: app_icon::SIZE, height: app_icon::SIZE };
+        }
+    }
     match image::load_from_memory(include_bytes!("../assets/cruxy-256.png")) {
         Ok(img) => {
             let rgba = img.to_rgba8();
@@ -102,7 +111,7 @@ fn main() -> eframe::Result<()> {
         .with_app_id("cruxy")
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([940.0, 560.0])
-        .with_icon(app_icon());
+        .with_icon(window_icon());
     // Discord's desktop app draws its own title bar. On macOS it keeps the
     // window's traffic lights, over the left end of that bar. On Windows it
     // can be Windows' own instead (see window_frame.rs).

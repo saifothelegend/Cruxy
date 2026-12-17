@@ -27,12 +27,15 @@ Purple, black and see-through, with a game overlay, quests and plugins. No Elect
   memory instead of hundreds.
 - **Purple, black and transparent theme**, with the **Animations** and **Transparency** plugins
   and a **wallpaper search** for the background.
+- **Custom app icon**: search free icons online (Iconify) or use a picture of your own, for the
+  taskbar, the notification area and the Start menu, desktop and pinned shortcuts.
 - **Game overlay**, like Discord's, set up in Settings → Plugins → Game Overlay:
   - who's in your call, with speaking rings, mute and deafen marks, and who's live;
   - **avatar decorations**, and **animated avatars and decorations that move while that person
     talks**;
   - a lock key (Shift + \` by default, change it to any combination) to unlock the overlay, use
-    its buttons (mute, deafen, camera, Go Live, leave) and **drag it anywhere**;
+    its buttons (mute, deafen, camera, Go Live, leave) and **drag each piece (voice, game &
+    quests, videos) to its own spot**;
   - large or small avatars, names always / while speaking / never, everyone or only who's
     talking, text chat notifications in any corner, opacity and size;
   - its own click-through window on top of the game: **nothing is injected into the game**, so
@@ -45,6 +48,8 @@ Purple, black and see-through, with a game overlay, quests and plugins. No Elect
   in chat play with a waveform you can click to skip around, and 1×, 1.5× or 2× speed.
 - **Favourite GIFs from chat**: hover a GIF in any message and click its star to add it to (or
   remove it from) your Discord favourites, as in Discord.
+- **USRBG** plugin (as in Vencord): custom profile banners from the USRBG database, on profile
+  cards and voice tiles.
 - **Server Notifications** plugin: pick the servers you want notifications from and the rest
   are muted for you.
 - **Plugins** inspired by Vencord: message logger, silent typing, translate, text replace and
@@ -99,8 +104,8 @@ cargo run --release             # log in with your Discord account
 
 Your login token is kept in Windows Credential Manager and only ever sent to Discord. Cruxy talks
 to Discord's servers, to the media hosts Discord's own client loads from (pictures, GIFs, embeds),
-and to Wallhaven when you use the wallpaper search. It has no analytics, no telemetry and no
-update server.
+to Wallhaven when you use the wallpaper search, and to Iconify when you search for an app icon.
+It has no analytics, no telemetry and no update server.
 
 ## 🙏 Credits
 

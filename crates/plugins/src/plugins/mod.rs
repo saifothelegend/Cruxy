@@ -26,7 +26,7 @@ pub use always_trust::AlwaysTrust;
 pub use anonymise_file_names::AnonymiseFileNames;
 pub use better_nsfw_tag::BetterNsfwTag;
 pub use clear_urls::ClearUrls;
-pub use fx_plugins::{Animations, GameOverlay, NotificationAllowList, Transparency};
+pub use fx_plugins::{Animations, GameOverlay, NotificationAllowList, Transparency, Usrbg};
 pub use game_activity_toggle::GameActivityToggle;
 pub use member_count::MemberCount;
 pub use message_logger::MessageLogger;
@@ -73,5 +73,6 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         Box::new(Transparency),
         Box::new(GameOverlay),
         Box::new(NotificationAllowList),
+        Box::new(Usrbg),
     ]
 }

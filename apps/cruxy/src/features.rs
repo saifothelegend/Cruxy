@@ -420,11 +420,15 @@ pub struct LocalPrefs {
     /// Self mute / deafen, kept across restarts like Discord's client.
     pub self_mute: bool,
     pub self_deaf: bool,
-    /// Tell the Cruxy registry you use Cruxy (the Cruxy badge on
-    /// your profile, as other Cruxy users see it).
-    pub share_cruxy: bool,
     /// The emoji picker's skin tone: 0 none, 1 light … 5 dark.
     pub skin_tone: u8,
+    /// The first-run tour was taken (or skipped).
+    pub tour_done: bool,
+    /// The custom app icon (src/app_icon.rs): its Iconify name ("mdi:cat"),
+    /// "picture" for one of your own, or "" for Cruxy's logo.
+    pub app_icon: String,
+    /// The tile behind a one-colour app icon, "#rrggbb"; "" for none.
+    pub app_icon_bg: String,
     /// Closing the window keeps Cruxy running in the notification area:
     /// Discord's "Minimize to Tray", on out of the box as in Discord. (0.4.40
     /// had it off as `close_to_tray`; a new name, so the default reaches
@@ -576,9 +580,10 @@ impl Default for LocalPrefs {
             spellcheck: true,
             self_mute: false,
             self_deaf: false,
-            // Off until switched on: it contacts Cruxy's own server.
-            share_cruxy: false,
             skin_tone: 0,
+            tour_done: false,
+            app_icon: String::new(),
+            app_icon_bg: String::new(),
             minimize_to_tray: true,
             windows_title_bar: None,
             frame_checked: String::new(),
@@ -656,6 +661,17 @@ pub fn load_prefs(dir: Option<&Path>) -> LocalPrefs {
         *seen = Some(v);
     }
     prefs
+}
+
+/// Whether a custom app icon is picked (src/app_icon.rs), read before the
+/// window is made: the window starts with it.
+pub fn has_app_icon(dir: Option<&Path>) -> bool {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Saved {
+        app_icon: String,
+    }
+    dir.and_then(|d| std::fs::read_to_string(d.join("prefs.json")).ok()).and_then(|s| serde_json::from_str::<Saved>(&s).ok()).is_some_and(|s| !s.app_icon.is_empty())
 }
 
 /// The saved "Use Windows' Title Bar", read before the window is made (the

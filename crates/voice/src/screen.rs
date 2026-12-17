@@ -625,6 +625,8 @@ struct ScreenEncoder {
     bitrate: u32,
     /// The previous picture was dropped after encoding: the next one must be a keyframe.
     restart: bool,
+    /// Pictures in a row the hardware encoder was too busy for.
+    busy: u32,
 }
 
 #[cfg(target_os = "windows")]
@@ -653,6 +655,7 @@ impl ScreenEncoder {
             settings,
             bitrate,
             restart: false,
+            busy: 0,
         })
     }
 
@@ -708,7 +711,17 @@ impl ScreenEncoder {
             match encoded {
                 Ok(encoded) => {
                     self.restart = false;
+                    self.busy = 0;
                     return Ok(encoded);
+                }
+                // A busy GPU (a game): skip this picture and keep the encoder. Only some
+                // five seconds without an answer count as a broken one.
+                Err(hardware::BUSY) if self.busy < 20 => {
+                    self.busy += 1;
+                    if self.busy == 1 {
+                        log::info!("screen encoder: the hardware encoder is busy; skipping pictures until it answers");
+                    }
+                    return Ok((Vec::new(), false));
                 }
                 // One picture over the transport limit is dropped, not a broken encoder.
                 // Later pictures would reference it, so the next one is a keyframe.
@@ -719,6 +732,7 @@ impl ScreenEncoder {
                 Err(_) => {}
             }
             // The viewer must restart from a keyframe once the software encoder takes over.
+            log::warn!("screen encoder: the hardware encoder stopped answering; switching to OpenH264");
             self.hardware = None;
             self.software = Some(encoder(self.settings, self.bitrate)?);
             software_force = true;

@@ -84,6 +84,25 @@ struct GlowWinitRunning<'app> {
 /// screen can stand in for one on a faster screen.
 pub static DISPLAY_HZ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Cruxy: viewports that may show at most so many frames a second (the game
+/// overlay: a screen-sized colour-keyed window, which Windows copies whole
+/// for every frame it presents, has no use for the display's 144).
+static FRAME_CAPS: std::sync::Mutex<Vec<(ViewportId, std::time::Duration)>> = std::sync::Mutex::new(Vec::new());
+
+/// Cruxy: cap `viewport` at `fps` frames a second (0 lifts the cap).
+pub fn cap_frame_rate(viewport: ViewportId, fps: u32) {
+    if let Ok(mut caps) = FRAME_CAPS.lock() {
+        caps.retain(|(v, _)| *v != viewport);
+        if fps > 0 {
+            caps.push((viewport, std::time::Duration::from_secs_f64(1.0 / f64::from(fps))));
+        }
+    }
+}
+
+fn frame_cap(viewport: ViewportId) -> Option<std::time::Duration> {
+    FRAME_CAPS.lock().ok()?.iter().find(|(v, _)| *v == viewport).map(|(_, d)| *d)
+}
+
 /// Cruxy: the last frame a viewport presented. A new frame that would look
 /// exactly the same (same shapes, no texture changes, same window) is not
 /// tessellated, drawn or presented again: moving the pointer over things that
@@ -583,6 +602,12 @@ impl<'app> GlowWinitRunning<'app> {
         // one that wasn't drawn doesn't, so the frame after it waits here.
         // Otherwise the pointer's every move (500 or 1000 a second) would run
         // the UI, where the display only shows a new frame every few ms.
+        if let (Some(cap), Some(&(started, _))) = (frame_cap(viewport_id), self.frame_started.get(&viewport_id)) {
+            let next = started + cap;
+            if Instant::now() < next {
+                return Ok(EventResult::RepaintAt(window_id, next));
+            }
+        }
         if let Some(&(started, false)) = self.frame_started.get(&viewport_id) {
             if self.on_screen.contains_key(&viewport_id) {
                 let next = started + self.frame_interval(viewport_id);

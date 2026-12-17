@@ -179,7 +179,7 @@ pub use native::file_storage::storage_dir;
 /// Cruxy: see `native::glow_integration::DISPLAY_HZ`.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "glow")]
-pub use native::DISPLAY_HZ;
+pub use native::{cap_frame_rate, DISPLAY_HZ};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon_data;

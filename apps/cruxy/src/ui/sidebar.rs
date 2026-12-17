@@ -2301,6 +2301,7 @@ impl Cruxy {
         }
         let g = Rect::from_min_size(pos2(row.right() - 13.0 - 32.0, cy - 16.0), vec2(32.0, 32.0));
         let b = ui.interact(g, ui.id().with("panel_settings"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        super::tour::mark(ui.ctx(), "settings", g);
         ui.painter().rect_filled(g, 8.0, fill(false, b.hovered()));
         super::paint_icon(ui.painter(), Rect::from_center_size(g.center(), vec2(20.0, 20.0)), icon::SETTINGS, icon_c(b.hovered()));
         let open_settings = b.on_hover_text(crate::i18n::tr("User Settings")).clicked();

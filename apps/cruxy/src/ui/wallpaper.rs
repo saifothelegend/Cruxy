@@ -240,7 +240,7 @@ fn search(query: &str, page: u32) -> Result<(Vec<Item>, u32), String> {
 }
 
 /// A rounded button in the theme's accent (filled) or quiet (outlined).
-fn button(ui: &mut egui::Ui, t: &Theme, label: &str, filled: bool) -> egui::Response {
+pub(super) fn button(ui: &mut egui::Ui, t: &Theme, label: &str, filled: bool) -> egui::Response {
     let font = crate::style::medium(14.0);
     let w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x;
     let (rect, r) = ui.allocate_exact_size(vec2(w + 32.0, 36.0), egui::Sense::click());
@@ -257,7 +257,7 @@ fn button(ui: &mut egui::Ui, t: &Theme, label: &str, filled: bool) -> egui::Resp
 }
 
 /// A quick-search chip.
-fn chip(ui: &mut egui::Ui, t: &Theme, label: &str, on: bool) -> egui::Response {
+pub(super) fn chip(ui: &mut egui::Ui, t: &Theme, label: &str, on: bool) -> egui::Response {
     let font = egui::FontId::proportional(13.0);
     let w = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x;
     let (rect, r) = ui.allocate_exact_size(vec2(w + 24.0, 28.0), egui::Sense::click());
@@ -309,12 +309,16 @@ pub fn search_ui(ui: &mut egui::Ui, t: &Theme, current: &str) -> Option<String> 
         let s = &mut *s;
         let ctx = ui.ctx().clone();
         ui.add_space(10.0);
-        egui::Frame::none().fill(t.bg_secondary_alt).rounding(12.0).inner_margin(16.0).stroke(Stroke::new(1.0_f32, t.border_subtle)).show(ui, |ui| {
+        egui::Frame::none().show(ui, |ui| {
             ui.set_width(ui.available_width());
             // Header, with the current wallpaper on the right.
             ui.horizontal(|ui| {
+                let (g, _) = ui.allocate_exact_size(vec2(34.0, 34.0), egui::Sense::hover());
+                ui.painter().rect_filled(g, 10.0, t.accent.gamma_multiply(0.22));
+                glyph(ui.painter(), g.shrink(8.0), t.accent);
+                ui.add_space(4.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(crate::i18n::tr("Wallpapers")).font(crate::style::medium(18.0)).color(t.header_primary));
+                    ui.label(RichText::new(crate::i18n::tr("Wallpaper")).font(crate::style::medium(20.0)).color(t.header_primary));
                     ui.label(RichText::new(crate::i18n::tr("From wallhaven.cc · safe-for-work only · click one to use it")).size(12.5).color(t.text_muted));
                 });
                 if current.starts_with("https://") {
@@ -403,6 +407,114 @@ pub fn search_ui(ui: &mut egui::Ui, t: &Theme, current: &str) -> Option<String> 
         });
     });
     picked
+}
+
+/// A picture glyph: a frame with a sun and two hills.
+pub fn glyph(p: &egui::Painter, r: Rect, c: Color32) {
+    let s = r.width().min(r.height());
+    let b = Rect::from_center_size(r.center(), vec2(s, s * 0.82));
+    p.rect_stroke(b, s * 0.16, Stroke::new(s * 0.1, c));
+    p.circle_filled(pos2(b.left() + b.width() * 0.7, b.top() + b.height() * 0.32), s * 0.09, c);
+    let base = b.bottom() - s * 0.14;
+    let x = |f: f32| b.left() + b.width() * f;
+    let y = |f: f32| b.top() + b.height() * f;
+    p.add(egui::Shape::convex_polygon(vec![pos2(x(0.14), base), pos2(x(0.4), y(0.42)), pos2(x(0.66), base)], c, Stroke::NONE));
+    p.add(egui::Shape::convex_polygon(vec![pos2(x(0.5), base), pos2(x(0.68), y(0.6)), pos2(x(0.86), base)], c, Stroke::NONE));
+}
+
+thread_local! {
+    static OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Opens the wallpaper picker (Home's "Wallpaper" button).
+pub fn open() {
+    OPEN.with(|o| o.set(true));
+}
+
+impl crate::app::Cruxy {
+    /// The wallpaper picker: the search and its grid, and below them what's
+    /// behind the chat (the wallpaper, your desktop, or nothing). A pick
+    /// switches the Transparency plugin on and to the wallpaper at once.
+    pub fn wallpaper_dialog_ui(&mut self, ctx: &egui::Context) {
+        if !OPEN.with(|o| o.get()) {
+            return;
+        }
+        let t = self.theme.clone();
+        let entry = self.plugins.entries().iter().position(|e| e.meta.id == TRANSPARENCY_ID);
+        let on = self.plugins.enabled(TRANSPARENCY_ID).is_some();
+        let current = self.plugins.enabled(TRANSPARENCY_ID).map(|e| e.settings.text("wallpaper")).unwrap_or_default();
+        let mode = mode_of(&self.plugins);
+        let screen = ctx.screen_rect();
+        let width = (screen.width() - 80.0).clamp(360.0, 860.0);
+        let tall = (screen.height() - 220.0).max(220.0);
+        let mut picked: Option<String> = None;
+        let mut set_mode: Option<&str> = None;
+        let mut done = false;
+        let dim = super::guild_pages::modal_frame(ctx, &t, "wallpaper_dialog", width, |ui| {
+            egui::Frame::none().inner_margin(egui::Margin { left: 22.0, right: 22.0, top: 12.0, bottom: 10.0 }).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("wallpaper_dialog_scroll").max_height(tall).auto_shrink([false, true]).show(ui, |ui| {
+                    picked = search_ui(ui, &t, &current);
+                });
+            });
+            // Footer: what's behind the chat, and Done.
+            let footer = egui::Frame::none().fill(t.bg_secondary).rounding(egui::Rounding { nw: 0.0, ne: 0.0, sw: 12.0, se: 12.0 }).inner_margin(egui::Margin::symmetric(22.0, 14.0));
+            footer.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(crate::i18n::tr("Background")).font(crate::style::medium(14.0)).color(t.header_secondary));
+                    ui.add_space(6.0);
+                    let mut modes = vec![("Wallpaper", "wallpaper", Mode::Wallpaper)];
+                    if TRANSPARENT_WINDOW.load(Relaxed) {
+                        modes.push(("See-through", "see-through", Mode::SeeThrough));
+                    }
+                    modes.push(("Off", "solid", Mode::Solid));
+                    for (label, key, m) in modes {
+                        let lit = if m == Mode::Solid { !on || mode == Mode::Solid } else { on && mode == m };
+                        if chip(ui, &t, crate::i18n::tr(label), lit).clicked() {
+                            set_mode = Some(key);
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        done |= button(ui, &t, crate::i18n::tr("Done"), true).clicked();
+                    });
+                });
+            });
+        });
+        done |= dim || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let Some(i) = entry else {
+            OPEN.with(|o| o.set(!done));
+            return;
+        };
+        let mut changed = false;
+        if let Some(url) = picked {
+            if !url.is_empty() {
+                if !on {
+                    self.plugins.set_enabled(i, true);
+                }
+                self.plugins.set_setting(i, "mode", plugins::SettingValue::Text("wallpaper".into()));
+            }
+            self.plugins.set_setting(i, "wallpaper", plugins::SettingValue::Text(url));
+            changed = true;
+        }
+        if let Some(key) = set_mode {
+            if key == "solid" {
+                if on {
+                    self.plugins.set_setting(i, "mode", plugins::SettingValue::Text(key.into()));
+                }
+            } else {
+                if !on {
+                    self.plugins.set_enabled(i, true);
+                }
+                self.plugins.set_setting(i, "mode", plugins::SettingValue::Text(key.into()));
+            }
+            changed = true;
+        }
+        if changed {
+            self.apply_theme();
+        }
+        OPEN.with(|o| o.set(!done));
+    }
 }
 
 #[cfg(test)]

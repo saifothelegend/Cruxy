@@ -8,6 +8,7 @@ pub const ANIMATIONS_ID: &str = "Animations";
 pub const TRANSPARENCY_ID: &str = "Transparency";
 pub const GAME_OVERLAY_ID: &str = "GameOverlay";
 pub const NOTIFY_ALLOW_ID: &str = "NotificationAllowList";
+pub const USRBG_ID: &str = "USRBG";
 
 /// More motion: page switches, popups / menus / dialogs opening and closing
 /// (style and speed), and a glow when you join or leave a call.
@@ -101,7 +102,7 @@ impl Plugin for GameOverlay {
         PluginMeta {
             id: GAME_OVERLAY_ID,
             name: "Game Overlay",
-            description: "Discord-style overlay on top of your game: voice bubbles with avatar decorations (animated avatars move while that person talks), a green ring on whoever's talking, mute and deafen badges, the call's cameras and screen shares, message pop-ups, the game you're playing and quest progress, all animated. Press your lock key (Shift + ` until you set another) to unlock it: mute, deafen, camera, Go Live with the game, leave, watch streams, and drag it anywhere. It's pure Rust and redraws only when something changes. Nothing is injected into the game, so it's safe with anti-cheat; it shows over windowed and borderless (windowed fullscreen) games, not exclusive fullscreen.",
+            description: "Discord-style overlay on top of your game: voice bubbles with avatar decorations (animated avatars move while that person talks), a green ring on whoever's talking, mute and deafen badges, the call's cameras and screen shares, message pop-ups, the game you're playing and quest progress, all animated. Press your lock key (Shift + ` until you set another) to unlock it: mute, deafen, camera, Go Live with the game, leave, watch streams, and drag each piece (voice, game & quests, videos) anywhere on its own. It's pure Rust and redraws only when something changes. Nothing is injected into the game, so it's safe with anti-cheat; it shows over windowed and borderless (windowed fullscreen) games, not exclusive fullscreen.",
             authors: &["Cruxy", "Claude"],
             vencord_equivalent: None,
             default_enabled: false,
@@ -118,7 +119,7 @@ impl Plugin for GameOverlay {
                 "game",
                 &[("game", "While a detected game is in front"), ("call", "While a game is in front or you're in a call"), ("always", "Always (for testing)")],
             ),
-            SettingDef::select("position", "Voice widget position", "Which corner it sits in. Unlock the overlay to drag it anywhere instead.", "top-left", &CORNERS),
+            SettingDef::select("position", "Voice widget position", "Which corner it sits in. Unlock the overlay to drag each piece anywhere instead.", "top-left", &CORNERS),
             SettingDef::select("avatarSize", "Avatar size", "How big the voice bubbles are.", "large", &[("large", "Large"), ("small", "Small")]),
             SettingDef::select(
                 "names",
@@ -148,6 +149,7 @@ impl Plugin for GameOverlay {
             SettingDef::bool("game", "Game & quests", "What you're playing, and the progress of quests counting right now.", true),
             SettingDef::number("opacity", "Opacity", "How solid the overlay's cards are.", 0.85, 0.3, 1.0),
             SettingDef::number("scale", "Size", "How big the overlay is.", 1.0, 0.7, 1.6),
+            SettingDef::number("videoWidth", "Stream size", "How wide streams and cameras are in the overlay. You can also drag a stream's corner while the overlay is unlocked.", 300.0, 200.0, 1280.0),
         ]
     }
 }
@@ -182,4 +184,34 @@ pub fn enabled_in_file(path: &std::path::Path, id: &str) -> bool {
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v.get("plugins")?.get(id)?.get("enabled")?.as_bool())
         .unwrap_or(false)
+}
+
+/// Vencord's USRBG: custom profile banners from the USRBG database
+/// (usrbg.is-hardly.online), for everyone who set one there.
+pub struct Usrbg;
+
+impl Plugin for Usrbg {
+    fn meta(&self) -> PluginMeta {
+        PluginMeta {
+            id: USRBG_ID,
+            name: "USRBG",
+            description: "Shows the custom profile banners people set in the USRBG database (usrbg.is-hardly.online), Nitro or not. Cruxy downloads the list of who has one when it starts (about 6 MB), then each banner when a profile with one is opened.",
+            authors: &["Cruxy", "Claude"],
+            vencord_equivalent: Some("USRBG"),
+            default_enabled: false,
+        }
+    }
+
+    fn settings(&self) -> Vec<SettingDef> {
+        vec![
+            SettingDef::select(
+                "nitroFirst",
+                "Banner to use",
+                "Which banner shows when someone has both a Nitro banner and a USRBG one.",
+                "nitro",
+                &[("nitro", "Their Nitro banner"), ("usrbg", "Their USRBG banner")],
+            ),
+            SettingDef::bool("voiceBackground", "Voice backgrounds", "Use USRBG banners as the backgrounds of people's tiles in voice calls too.", true),
+        ]
+    }
 }

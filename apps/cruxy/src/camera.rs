@@ -52,6 +52,11 @@ impl CameraState {
         self.remote.clear();
     }
 
+    /// The call's cameras, for a window that pulls their pictures itself (the overlay).
+    pub fn feeds(&self) -> Option<Arc<voice::CameraFeeds>> {
+        self.feeds.clone()
+    }
+
     /// `user`'s camera picture, while their camera is on and a picture has arrived.
     pub fn remote_texture(&mut self, ctx: &egui::Context, user: u64) -> Option<egui::TextureHandle> {
         let Some(frame) = self.feeds.as_ref().and_then(|f| f.latest(user)) else {

@@ -128,7 +128,12 @@ void main() {
     // Dither the float color down to eight bits to reduce banding.
     // This step is optional for egui backends.
 #if DITHERING
-    frag_color_gamma.rgb = dither_interleaved(frag_color_gamma.rgb, 256.);
+    // Cruxy: near-black stays exact. The game overlay's see-through colour
+    // is a colour key (1, 2, 3); dithered, some of its pixels came out a
+    // shade off and showed as dark dots over the game.
+    if (max(max(frag_color_gamma.r, frag_color_gamma.g), frag_color_gamma.b) > 6.0 / 255.0) {
+        frag_color_gamma.rgb = dither_interleaved(frag_color_gamma.rgb, 256.);
+    }
 #endif
     gl_FragColor = frag_color_gamma;
 #if DUAL_SOURCE

@@ -31,7 +31,7 @@ pub enum TrayAction {
 }
 
 #[cfg(windows)]
-pub use win::{ask_others_to_quit, from_tray, has_taskbar_button, is_foreground, notify, others_running, remove, round_corners, set_badge, taskbar_restarted, set_window_icons, start, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus, to_tray};
+pub use win::{ask_others_to_quit, from_tray, has_taskbar_button, is_foreground, notify, others_running, remove, round_corners, set_badge, set_custom_icon, taskbar_restarted, set_window_icons, start, system_animations, system_high_contrast, system_light_theme, take_keyboard_focus, to_tray};
 #[cfg(target_os = "linux")]
 pub use linux::{remove, start};
 
@@ -677,16 +677,73 @@ mod win {
     /// The window's taskbar / Alt+Tab (big) and title (small) icons, taken
     /// from the exe's own icon at exactly the sizes Windows asks for: the
     /// one eframe sets is a single 256 px image Windows scales down roughly.
+    /// (A custom app icon, src/app_icon.rs, when one is picked.)
     pub fn set_window_icons(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
         unsafe {
-            let hinst = GetModuleHandleW(std::ptr::null());
-            for (kind, cx, cy) in [(ICON_BIG, SM_CXICON, SM_CYICON), (ICON_SMALL, SM_CXSMICON, SM_CYSMICON)] {
-                let icon = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, GetSystemMetrics(cx), GetSystemMetrics(cy), LR_DEFAULTCOLOR);
+            for (kind, cx) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
+                let icon = icon_at(GetSystemMetrics(cx));
                 if !icon.is_null() {
+                    // (The one it replaces may be winit's own: left alone.)
                     SendMessageW(hwnd as HWND, WM_SETICON, kind as WPARAM, icon as LPARAM);
                 }
             }
         }
+    }
+
+    /// The custom app icon (RGBA at `app_icon::SIZE`), if one is picked.
+    static CUSTOM: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+    /// Use a custom app icon (`None`: the exe's own again) for the window
+    /// and the notification-area icon.
+    pub fn set_custom_icon(hwnd: isize, icon: Option<&[u8]>) {
+        if let Ok(mut c) = CUSTOM.lock() {
+            *c = icon.map(|i| i.to_vec());
+        }
+        set_window_icons(hwnd);
+        let h = TRAY_HWND.load(Ordering::Acquire);
+        if h != 0 {
+            unsafe {
+                let mut nid = icon_data(h as HWND);
+                nid.uFlags = NIF_ICON;
+                nid.hIcon = icon_at(GetSystemMetrics(SM_CXSMICON));
+                Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+        }
+    }
+
+    /// Cruxy's icon at `n` px: the custom one, or the exe's (cruxy.rc:
+    /// resource 1). The caller owns it.
+    unsafe fn icon_at(n: i32) -> HICON {
+        let custom = CUSTOM.lock().ok().and_then(|c| c.clone());
+        match custom {
+            Some(rgba) => rgba_icon(&rgba, n.clamp(16, 256) as usize),
+            None => LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as *const u16, IMAGE_ICON, n, n, LR_DEFAULTCOLOR) as HICON,
+        }
+    }
+
+    /// An icon from straight RGBA at `app_icon::SIZE`, resized to `n` px.
+    unsafe fn rgba_icon(rgba: &[u8], n: usize) -> HICON {
+        use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+        let small = crate::app_icon::scaled(rgba, crate::app_icon::SIZE, n as u32);
+        // Premultiplied BGRA, which is what a 32-bit icon wants.
+        let px: Vec<u8> = small
+            .chunks_exact(4)
+            .flat_map(|p| {
+                let a = p[3] as u32;
+                [(p[2] as u32 * a / 255) as u8, (p[1] as u32 * a / 255) as u8, (p[0] as u32 * a / 255) as u8, p[3]]
+            })
+            .collect();
+        let color = CreateBitmap(n as i32, n as i32, 1, 32, px.as_ptr() as *const core::ffi::c_void);
+        let mask_bits = vec![0u8; n.div_ceil(16) * 2 * n];
+        let mask = CreateBitmap(n as i32, n as i32, 1, 1, mask_bits.as_ptr() as *const core::ffi::c_void);
+        let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(color as _);
+        DeleteObject(mask as _);
+        icon
     }
 
     unsafe fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -698,9 +755,8 @@ mod win {
     }
 
     unsafe fn add_icon(hwnd: HWND) {
-        let hinst = GetModuleHandleW(std::ptr::null());
-        // The exe's icon (cruxy.rc: resource 1), at the small-icon size.
-        let icon = LoadImageW(hinst, 1 as *const u16, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+        // Cruxy's icon at the small-icon size.
+        let icon = icon_at(GetSystemMetrics(SM_CXSMICON));
         let mut nid = icon_data(hwnd);
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;

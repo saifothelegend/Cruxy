@@ -22,21 +22,20 @@
 use crate::app::Cruxy;
 use crate::style::icon_font;
 use discord::model::Id;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, ViewportBuilder, ViewportCommand, ViewportId};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, ViewportBuilder, ViewportId};
 use plugins::plugins::fx_plugins::GAME_OVERLAY_ID;
 use plugins::{PluginSettings, SettingValue};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{LazyLock, Mutex, Once};
+use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
 
 const TITLE: &str = "Cruxy overlay";
 const NOTICES_TITLE: &str = "Cruxy notices";
-/// The overlay window's size (points); everything sits in its corner and the
-/// rest is see-through and click-through.
-const SIZE: egui::Vec2 = egui::Vec2 { x: 420.0, y: 900.0 };
+/// The overlay's window covers the game's screen: its pieces each sit in
+/// their own spot and the rest is see-through and click-through.
 /// The notifications' own window, in their corner.
 const NOTICES_SIZE: egui::Vec2 = egui::Vec2 { x: 380.0, y: 260.0 };
 const MARGIN: f32 = 16.0;
@@ -88,7 +87,7 @@ static NOTICES_UP: AtomicBool = AtomicBool::new(false);
 /// Unlocked, the pointer is over something drawn (only then does the window
 /// take clicks).
 static OVER: AtomicBool = AtomicBool::new(false);
-/// The overlay is being dragged: it keeps the clicks until it's dropped.
+/// A piece of the overlay is being dragged: it keeps the clicks until it's dropped.
 static DRAGGING: AtomicBool = AtomicBool::new(false);
 /// The lock key: up to four Windows key codes, one per byte, held together.
 static LOCK_KEYS: AtomicU32 = AtomicU32::new(VK_SHIFT | VK_OEM_3 << 8);
@@ -260,7 +259,32 @@ struct Look {
     /// The notifications' corner (their own window), when it isn't the
     /// voice widget's.
     notices: Option<(bool, bool)>,
+    /// Where each piece was dragged to ("x,y" fractions of the screen,
+    /// the piece's corner nearest the screen's edges), by [`Piece`].
+    places: [Option<(f32, f32)>; 3],
+    /// How wide streams and cameras are (points, before `scale`; 0: the default).
+    video_w: f32,
 }
+
+/// Streams' width when nothing else was picked (points, before scale).
+const VIDEO_W: f32 = 300.0;
+/// What a stream can be resized to.
+const VIDEO_W_RANGE: std::ops::RangeInclusive<f32> = 200.0..=1280.0;
+
+/// The overlay's pieces, each dragged on its own: the voice widget (with
+/// the call's buttons and message pop-ups), the game & quests, the videos.
+/// One that hasn't been dragged sits in the voice widget's corner with it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Piece {
+    Voice = 0,
+    Game = 1,
+    Videos = 2,
+}
+
+const PIECES: [Piece; 3] = [Piece::Voice, Piece::Game, Piece::Videos];
+
+/// The plugin settings that keep where each piece was dragged to.
+pub const PLACE_KEYS: [&str; 3] = ["pos", "posGame", "posVideos"];
 
 #[derive(Clone)]
 struct Member {
@@ -291,10 +315,55 @@ struct QuestLine {
     progress: f32,
 }
 
+/// Where a video's newest picture comes from: the overlay pulls them itself,
+/// as fast as they arrive, so a stream isn't held to the app's own pace (the
+/// app's window, behind a game, wakes only every half second).
+type Feed = Arc<dyn Fn() -> Option<voice::VideoFrame> + Send + Sync>;
+
+/// How often the frame watcher looks for a new picture while videos show.
+const VIDEO_POLL: Duration = Duration::from_millis(4);
+
+/// The fastest the overlay animates (it covers the whole screen, and a
+/// colour-keyed window costs a copy of all of it every frame): 60 a second,
+/// not the display's 144.
+const FRAME: Duration = Duration::from_millis(16);
+
+/// The videos' feeds and the picture each last showed: the watcher thread
+/// wakes the overlay the moment one has a newer picture, so a stream shows at
+/// its own 30 or 60 fps and nothing redraws between its frames.
+static FEEDS: Mutex<Vec<(Feed, u64)>> = Mutex::new(Vec::new());
+static FEED_WATCH: Once = Once::new();
+
+fn watch_feeds(ctx: &egui::Context) {
+    let ctx = ctx.clone();
+    FEED_WATCH.call_once(move || {
+        let _ = std::thread::Builder::new().name("cruxy-overlay-frames".into()).spawn(move || loop {
+            let (any, new) = match FEEDS.lock() {
+                Ok(mut feeds) => {
+                    let mut new = false;
+                    for (feed, seen) in feeds.iter_mut() {
+                        if let Some(seq) = feed().map(|f| f.seq).filter(|s| s != seen) {
+                            *seen = seq;
+                            new = true;
+                        }
+                    }
+                    (!feeds.is_empty(), new)
+                }
+                Err(_) => (false, false),
+            };
+            if new {
+                ctx.request_repaint_of(overlay_id());
+            }
+            std::thread::sleep(if any { VIDEO_POLL } else { Duration::from_millis(120) });
+        });
+    });
+}
+
 #[derive(Clone)]
 struct Video {
     key: String,
     tex: egui::TextureHandle,
+    feed: Option<Feed>,
     label: String,
     live: bool,
     speaking: bool,
@@ -323,11 +392,17 @@ enum Action {
     Watch(u64),
     StopWatch(u64),
     Lock,
-    DragStart,
-    DragMove,
+    /// A piece starts moving, from where it is (window points).
+    DragStart(Piece, Rect),
+    DragMove(egui::Vec2),
     DragEnd,
-    /// Dropped after a drag: where the overlay's pieces are now (screen points).
-    Place(Rect),
+    /// Dropped after a drag: where the piece goes from now on.
+    Place(Piece, (f32, f32)),
+    /// A stream's corner dragged: its new width (points, before scale).
+    ResizeVideos(f32),
+    ResizeEnd,
+    /// Let go: the width streams keep from now on.
+    VideoWidth(f32),
 }
 
 /// What the app last gathered for the overlay.
@@ -350,14 +425,18 @@ struct Shared {
     input: Input,
     rows: Vec<Row>,
     videos_seen: HashMap<String, Instant>,
+    /// The overlay's own textures for the videos it pulls (the frame number each shows).
+    pulled: HashMap<String, (u64, Option<egui::TextureHandle>)>,
     shown_at: Option<Instant>,
     hint_until: Option<Instant>,
     /// Clicks, for the app.
     actions: Vec<Action>,
-    /// A drag: the pointer (screen pixels) and the window (points) at its start.
-    drag: Option<((i32, i32), Pos2)>,
-    /// Where the drag has the window now.
-    dragged_to: Option<Pos2>,
+    /// The piece being dragged, and how far it has moved (points).
+    drag: Option<(Piece, egui::Vec2)>,
+    /// Places dropped here that the plugin's settings don't have yet.
+    local: [Option<(f32, f32)>; 3],
+    /// A stream width picked here that the plugin's settings don't have yet.
+    local_video_w: Option<f32>,
     /// What the window last drew from (it redraws when this changes).
     fingerprint: u64,
 }
@@ -369,6 +448,11 @@ impl Cruxy {
         // Dev aid: CRUXY_DEV_VIEW=overlay shows it always, with samples.
         let dev = crate::diagnostics::dev_var("CRUXY_DEV_VIEW").as_deref() == Ok("overlay");
         let settings = match self.plugins.enabled(GAME_OVERLAY_ID) {
+            Some(entry) if dev => {
+                let mut d = entry.settings.clone();
+                d.set("when", SettingValue::Text("always".into()));
+                d
+            }
             Some(entry) => entry.settings.clone(),
             None if dev => {
                 use plugins::Plugin;
@@ -386,8 +470,16 @@ impl Cruxy {
         };
         if dev {
             static ONCE: Once = Once::new();
+            // A sample message every 8 seconds, to see one come and go.
+            static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+            if let Ok(mut last) = LAST.lock() {
+                if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(8)) {
+                    *last = Some(Instant::now());
+                    popup("Cruxy (#general, Test Server)", "This is how a message looks in the game overlay.");
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
             ONCE.call_once(|| {
-                popup("Cruxy (#general, Test Server)", "This is how a message looks in the game overlay.");
                 if crate::diagnostics::dev_var("CRUXY_DEV_OVERLAY_UNLOCKED").is_ok() {
                     UNLOCKED.store(true, Relaxed);
                 }
@@ -439,11 +531,7 @@ impl Cruxy {
         let notify = s.text("notifyPosition");
         let popups_here = texts && notify == "with";
         let notices = (texts && notify.contains('-')).then(|| corner(&notify));
-        let (mut right, mut bottom) = corner(&s.text("position"));
-        let dragged = parse_pos(&s.text("pos"));
-        if let Some((fx, fy)) = dragged {
-            (right, bottom) = (fx > 0.5, fy > 0.5);
-        }
+        let (right, bottom) = corner(&s.text("position"));
         let look = Look {
             right,
             bottom,
@@ -458,13 +546,15 @@ impl Cruxy {
             accent: self.theme.accent,
             lock_name: keys_name(&keys),
             notices,
+            places: PLACE_KEYS.map(|k| parse_pos(&s.text(k))),
+            video_w: (s.number("videoWidth") as f32).clamp(*VIDEO_W_RANGE.start(), *VIDEO_W_RANGE.end()),
         };
         let game = s
             .bool("game")
             .then(|| game_in_front.as_ref().or(self.running_games.first()).map(|g| (g.name.clone(), g.started_ms)))
             .flatten()
             .or_else(|| dev.then(|| ("Test Game".to_string(), chrono::Utc::now().timestamp_millis() - 754_000)));
-        let input = Input {
+        let mut input = Input {
             look,
             quests: if s.bool("game") { self.counting_quests() } else { Vec::new() },
             game,
@@ -522,24 +612,36 @@ impl Cruxy {
                 && !(popups_here && popups_waiting)
                 && !hint
                 && !unlocked;
+            // A stream just resized keeps its size until the settings have it.
+            if let Some(w) = sh.local_video_w {
+                if (input.look.video_w - w).abs() < 0.5 {
+                    sh.local_video_w = None;
+                } else {
+                    input.look.video_w = w;
+                }
+            }
+            // A piece just dropped stays put until the settings have it.
+            for (i, local) in sh.local.iter_mut().enumerate() {
+                if let Some(l) = *local {
+                    if input.look.places[i] == Some(l) {
+                        *local = None;
+                    } else {
+                        input.look.places[i] = Some(l);
+                    }
+                }
+            }
             let fp = fingerprint(&input, &sh.rows, unlocked);
-            let redraw = fp != sh.fingerprint || !input.videos.is_empty();
+            // (New pictures wake it on their own: see `watch_feeds`.)
+            let redraw = fp != sh.fingerprint;
             sh.fingerprint = fp;
             sh.input = input;
             (nothing, redraw, std::mem::take(&mut sh.actions))
         };
 
-        // Where it goes: its corner of the screen the game is on, or where
-        // it was dragged to (that point is the corner of its pieces nearest
-        // the screen's edge).
+        // The window covers the screen the game is on; its pieces sit where
+        // they were dragged to, or in the voice widget's corner.
         let ppp = ctx.pixels_per_point();
         let area = screen_area(ppp);
-        let size = vec2(SIZE.x.min(area.width() - 2.0 * MARGIN), SIZE.y.min(area.height() - 2.0 * MARGIN));
-        let anchor = match dragged {
-            Some((fx, fy)) => area.min + vec2(fx * area.width(), fy * area.height()),
-            None => pos2(if right { area.right() - MARGIN } else { area.left() + MARGIN }, if bottom { area.bottom() - MARGIN } else { area.top() + MARGIN }),
-        };
-        let at = pos2(if right { anchor.x - size.x } else { anchor.x }, if bottom { anchor.y - size.y } else { anchor.y });
         let builder = |title: &str, at: Pos2, size: egui::Vec2| {
             ViewportBuilder::default()
                 .with_title(title)
@@ -555,7 +657,12 @@ impl Cruxy {
                 .with_inner_size(size)
         };
         if !nothing {
-            ctx.show_viewport_deferred(overlay_id(), builder(TITLE, at, size), |ctx, _| overlay_ui(ctx));
+            static CAPPED: Once = Once::new();
+            CAPPED.call_once(|| {
+                eframe::cap_frame_rate(overlay_id(), 60);
+                eframe::cap_frame_rate(notices_id(), 60);
+            });
+            ctx.show_viewport_deferred(overlay_id(), builder(TITLE, area.min, area.size()), |ctx, _| overlay_ui(ctx));
             if redraw {
                 ctx.request_repaint_of(overlay_id());
             }
@@ -574,7 +681,7 @@ impl Cruxy {
         }
         NOTICES_UP.store(notices_up, Relaxed);
 
-        self.overlay_actions(actions, game_in_front.map(|g| g.name), area);
+        self.overlay_actions(actions, game_in_front.map(|g| g.name));
         if dev {
             // (The samples talk on a clock of their own.)
             ctx.request_repaint_after(Duration::from_millis(400));
@@ -595,7 +702,7 @@ impl Cruxy {
         }
     }
 
-    fn overlay_actions(&mut self, actions: Vec<Action>, game: Option<String>, area: Rect) {
+    fn overlay_actions(&mut self, actions: Vec<Action>, game: Option<String>) {
         for a in actions {
             match a {
                 Action::Mute => self.toggle_self_mute(),
@@ -617,18 +724,17 @@ impl Cruxy {
                 Action::Watch(u) => self.watch_stream(Id(u)),
                 Action::StopWatch(u) => self.stop_watch(Id(u)),
                 Action::Lock => UNLOCKED.store(false, Relaxed),
-                Action::Place(pieces) => {
-                    // The corner of the pieces nearest the screen's edges.
-                    let right = pieces.center().x > area.center().x;
-                    let bottom = pieces.center().y > area.center().y;
-                    let p = pos2(if right { pieces.right() } else { pieces.left() }, if bottom { pieces.bottom() } else { pieces.top() });
-                    let fx = ((p.x - area.left()) / area.width().max(1.0)).clamp(0.0, 1.0);
-                    let fy = ((p.y - area.top()) / area.height().max(1.0)).clamp(0.0, 1.0);
+                Action::Place(piece, (fx, fy)) => {
                     if let Some(i) = self.plugins.entries().iter().position(|e| e.meta.id == GAME_OVERLAY_ID) {
-                        self.plugins.set_setting(i, "pos", SettingValue::Text(format!("{fx:.4},{fy:.4}")));
+                        self.plugins.set_setting(i, PLACE_KEYS[piece as usize], SettingValue::Text(format!("{fx:.4},{fy:.4}")));
                     }
                 }
-                Action::DragStart | Action::DragMove | Action::DragEnd => {}
+                Action::VideoWidth(w) => {
+                    if let Some(i) = self.plugins.entries().iter().position(|e| e.meta.id == GAME_OVERLAY_ID) {
+                        self.plugins.set_setting(i, "videoWidth", SettingValue::Number(f64::from(w.round())));
+                    }
+                }
+                Action::DragStart(..) | Action::DragMove(_) | Action::DragEnd | Action::ResizeVideos(_) | Action::ResizeEnd => {}
             }
         }
     }
@@ -690,21 +796,43 @@ impl Cruxy {
         let ids = self.store.voice.get(&channel).cloned().unwrap_or_default();
         for id in ids.into_iter().filter(|i| Some(*i) != me) {
             if let Some(tex) = self.camera.remote_texture(ctx, id.0) {
-                out.push(Video { key: format!("cam-{}", id.0), tex, label: self.overlay_name(gid, channel, id), live: false, speaking: self.is_speaking(id), streamer: None, vis: 1.0 });
+                let feed: Option<Feed> = self.camera.feeds().map(|f| Arc::new(move || f.latest(id.0)) as Feed);
+            out.push(Video { key: format!("cam-{}", id.0), tex, feed, label: self.overlay_name(gid, channel, id), live: false, speaking: self.is_speaking(id), streamer: None, vis: 1.0 });
             }
         }
         if let Some(tex) = self.camera_texture(ctx) {
             let speaking = me.is_some_and(|m| self.is_speaking(m));
-            out.push(Video { key: "cam-me".into(), tex, label: crate::i18n::tr("You").to_string(), live: false, speaking, streamer: None, vis: 1.0 });
+            let feed: Option<Feed> = self.camera.on.clone().map(|c| Arc::new(move || c.preview()) as Feed);
+            out.push(Video { key: "cam-me".into(), tex, feed, label: crate::i18n::tr("You").to_string(), live: false, speaking, streamer: None, vis: 1.0 });
         }
-        let streams: Vec<(Id, Option<egui::TextureHandle>)> = self.watching.iter().map(|w| (w.streamer, w.frame.clone())).collect();
-        for (streamer, frame) in streams {
+        // A stream nobody has drawn yet still has a first picture waiting.
+        for w in self.watching.iter_mut().filter(|w| w.frame.is_none()) {
+            if let Some(f) = w.handle.as_ref().and_then(|h| h.latest_frame()) {
+                crate::golive::upload(ctx, &mut w.frame, &format!("go-live-watch-{}", w.streamer), &f);
+            }
+        }
+        let streams: Vec<(Id, Option<egui::TextureHandle>, Option<Feed>)> = self
+            .watching
+            .iter()
+            .map(|w| (w.streamer, w.frame.clone(), w.handle.clone().map(|h| Arc::new(move || h.latest_frame()) as Feed)))
+            .collect();
+        for (streamer, frame, feed) in streams {
             if let Some(tex) = frame {
-                out.push(Video { key: format!("live-{}", streamer.0), tex, label: self.overlay_name(gid, channel, streamer), live: true, speaking: false, streamer: Some(streamer.0), vis: 1.0 });
+                out.push(Video { key: format!("live-{}", streamer.0), tex, feed, label: self.overlay_name(gid, channel, streamer), live: true, speaking: false, streamer: Some(streamer.0), vis: 1.0 });
             }
         }
         out
     }
+}
+
+/// Where a piece at `r` goes from now on: its corner nearest the screen's
+/// edges, as fractions of `screen` (rounded the way the settings keep it).
+fn place_of(r: Rect, screen: Rect) -> (f32, f32) {
+    let right = r.center().x > screen.center().x;
+    let bottom = r.center().y > screen.center().y;
+    let p = pos2(if right { r.right() } else { r.left() }, if bottom { r.bottom() } else { r.top() });
+    let f = |v: f32, lo: f32, len: f32| (((v - lo) / len.max(1.0)).clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0;
+    (f(p.x, screen.left(), screen.width()), f(p.y, screen.top(), screen.height()))
 }
 
 /// A dragged position: "x,y" as fractions of the screen.
@@ -719,6 +847,8 @@ fn fingerprint(input: &Input, rows: &[Row], unlocked: bool) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     let l = &input.look;
     (l.right, l.bottom, l.opacity.to_bits(), l.scale.to_bits(), l.small, l.names, l.accent.to_array(), &l.lock_name, l.notices).hash(&mut h);
+    l.places.map(|p| p.map(|(x, y)| (x.to_bits(), y.to_bits()))).hash(&mut h);
+    l.video_w.to_bits().hash(&mut h);
     (&input.game, &input.channel, input.controls, input.popups_here, unlocked).hash(&mut h);
     for q in &input.quests {
         (&q.name, (q.progress * 1000.0) as i32).hash(&mut h);
@@ -762,13 +892,33 @@ fn overlay_ui(ctx: &egui::Context) {
         })
         .collect();
     let mut videos = input.videos.clone();
+    let keys: Vec<&str> = videos.iter().map(|v| v.key.as_str()).collect();
+    sh.pulled.retain(|k, _| keys.contains(&k.as_str()));
     for v in &mut videos {
         v.vis = sh.videos_seen.get(&v.key).map_or(1.0, |t| ease(t.elapsed().as_secs_f32() / EASE));
+        // The newest picture, straight from the call.
+        let Some(feed) = &v.feed else { continue };
+        let slot = sh.pulled.entry(v.key.clone()).or_insert((u64::MAX, None));
+        if let Some(f) = feed().filter(|f| f.seq != slot.0) {
+            slot.0 = f.seq;
+            crate::golive::upload(ctx, &mut slot.1, &format!("overlay-{}", v.key), &f);
+        }
+        if let Some(t) = &slot.1 {
+            v.tex = t.clone();
+        }
+    }
+    if let Ok(mut feeds) = FEEDS.lock() {
+        *feeds = videos.iter().filter_map(|v| Some((v.feed.clone()?, sh.pulled.get(&v.key).map_or(u64::MAX, |p| p.0)))).collect();
+        // (Tests pull by hand: a watcher would take their pictures.)
+        if !feeds.is_empty() && !cfg!(test) {
+            watch_feeds(ctx);
+        }
     }
     let popups = if input.popups_here { popup_ages() } else { Vec::new() };
     let view = View {
         look: &input.look,
         appear,
+        since: sh.shown_at.map_or(10.0, |t| t.elapsed().as_secs_f32()),
         unlocked,
         hint,
         game: input.game.clone(),
@@ -778,45 +928,63 @@ fn overlay_ui(ctx: &egui::Context) {
         videos,
         controls: input.controls,
         popups,
+        drag: sh.drag,
     };
     let mut actions = Vec::new();
     let mut out = Drawn::default();
     egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| out = draw(ui, &view, &mut actions));
 
-    // The window's place on screen (it may be mid-drag).
+    // The window's place on screen.
     let ppp = ctx.pixels_per_point();
-    let outer = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min);
-    let origin = sh.dragged_to.or(outer).unwrap_or(Pos2::ZERO);
+    let origin = ctx.input(|i| i.viewport().outer_rect).map_or(Pos2::ZERO, |r| r.min);
+    let screen = ctx.screen_rect();
     if let Ok(mut h) = HOT.lock() {
         *h = out.hot.iter().map(|r| [(origin.x + r.left()) * ppp, (origin.y + r.top()) * ppp, (origin.x + r.right()) * ppp, (origin.y + r.bottom()) * ppp]).collect();
     }
     let mut wake_app = false;
     for a in actions {
         match a {
-            Action::DragStart => {
-                if let (Some(c), Some(o)) = (cursor_pos(), outer) {
-                    sh.drag = Some((c, o));
-                    sh.dragged_to = Some(o);
-                    DRAGGING.store(true, Relaxed);
+            Action::DragStart(piece, at) => {
+                // It leaves the corner it shared (if it did) from where it is.
+                let place = place_of(at, screen);
+                sh.input.look.places[piece as usize] = Some(place);
+                sh.local[piece as usize] = Some(place);
+                sh.drag = Some((piece, egui::Vec2::ZERO));
+                DRAGGING.store(true, Relaxed);
+                ctx.request_repaint();
+            }
+            Action::DragMove(d) => {
+                if let Some((_, moved)) = sh.drag.as_mut() {
+                    *moved += d;
+                    ctx.request_repaint();
                 }
             }
-            Action::DragMove => {
-                if let (Some((c0, o)), Some(c)) = (sh.drag, cursor_pos()) {
-                    let to = o + vec2((c.0 - c0.0) as f32, (c.1 - c0.1) as f32) / ppp;
-                    sh.dragged_to = Some(to);
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(to));
+            Action::ResizeVideos(w) => {
+                DRAGGING.store(true, Relaxed);
+                sh.input.look.video_w = w;
+                sh.local_video_w = Some(w);
+                ctx.request_repaint();
+            }
+            Action::ResizeEnd => {
+                DRAGGING.store(false, Relaxed);
+                if let Some(w) = sh.local_video_w {
+                    sh.actions.push(Action::VideoWidth(w));
+                    wake_app = true;
                 }
+                ctx.request_repaint();
             }
             Action::DragEnd => {
                 DRAGGING.store(false, Relaxed);
-                if sh.drag.take().is_some() {
-                    let pieces = out.hot.iter().copied().reduce(|a, b| a.union(b));
-                    if let Some(p) = pieces {
-                        sh.actions.push(Action::Place(p.translate(origin.to_vec2())));
+                if let Some((piece, _)) = sh.drag.take() {
+                    if let Some((_, r)) = out.columns.iter().find(|(p, _)| *p == piece) {
+                        let place = place_of(*r, screen);
+                        sh.input.look.places[piece as usize] = Some(place);
+                        sh.local[piece as usize] = Some(place);
+                        sh.actions.push(Action::Place(piece, place));
                         wake_app = true;
                     }
                 }
-                sh.dragged_to = None;
+                ctx.request_repaint();
             }
             other => {
                 sh.actions.push(other);
@@ -832,7 +1000,7 @@ fn overlay_ui(ctx: &egui::Context) {
     // game's minutes, a pop-up leaving, the hint going), or never.
     let next = [Some(out.next), hint_next].into_iter().flatten().fold(f32::MAX, f32::min);
     if out.animating {
-        ctx.request_repaint();
+        ctx.request_repaint_after(FRAME);
     } else if out.pending {
         ctx.request_repaint_after(Duration::from_millis(150));
     } else if next < 3600.0 {
@@ -871,7 +1039,7 @@ fn notices_ui(ctx: &egui::Context) {
         // All gone: the app closes this window.
         ctx.request_repaint_of(ViewportId::ROOT);
     } else if animating {
-        ctx.request_repaint();
+        ctx.request_repaint_after(FRAME);
     } else {
         ctx.request_repaint_after(Duration::from_secs_f32(next.clamp(0.016, 10.0)));
     }
@@ -883,17 +1051,21 @@ fn popup_ages() -> Vec<(String, String, f32)> {
 
 /// A pop-up at `age`: (sliding in or out now, seconds until it next starts to).
 fn popup_timing(age: f32) -> (bool, f32) {
-    let out_at = POPUP.as_secs_f32() - 0.45;
-    if age < 0.3 || age >= out_at {
+    let life = POPUP.as_secs_f32();
+    if age < 0.34 || (age > life - 0.42 && age < life) {
         (true, 0.0)
+    } else if age < life {
+        // In between only its time bar moves: 20 steps a second is smooth
+        // enough for a thin bar, and a seventh of the display's 144.
+        (false, 0.05)
     } else {
-        (false, out_at - age)
+        (false, f32::MAX)
     }
 }
 
 fn popup_height(s: f32, age: f32) -> f32 {
-    let out = ((POPUP.as_secs_f32() - age) / 0.45).clamp(0.0, 1.0);
-    (54.0 * s + 6.0 * s) * ease(out)
+    let out = ((POPUP.as_secs_f32() - age) / 0.4).clamp(0.0, 1.0);
+    (58.0 * s + 6.0 * s) * ease(out)
 }
 
 // ---- dev samples (CRUXY_DEV_VIEW=overlay, test builds only) ------------
@@ -940,7 +1112,7 @@ fn dev_video(ctx: &egui::Context) -> Video {
             })
             .clone()
     });
-    Video { key: "dev".into(), tex, label: "Nova".into(), live: true, speaking: false, streamer: None, vis: 1.0 }
+    Video { key: "dev".into(), tex, feed: None, label: "Nova".into(), live: true, speaking: false, streamer: None, vis: 1.0 }
 }
 
 // ---- drawing --------------------------------------------------------------
@@ -950,6 +1122,8 @@ struct View<'a> {
     look: &'a Look,
     /// The overlay easing in (0..1).
     appear: f32,
+    /// Seconds since it came up (its pieces come in one after another).
+    since: f32,
     unlocked: bool,
     /// The "… to unlock" hint's visibility.
     hint: f32,
@@ -960,6 +1134,8 @@ struct View<'a> {
     videos: Vec<Video>,
     controls: Option<Controls>,
     popups: Vec<(String, String, f32)>,
+    /// The piece being dragged, and how far it has moved.
+    drag: Option<(Piece, egui::Vec2)>,
 }
 
 /// What drawing a frame found out.
@@ -973,6 +1149,8 @@ struct Drawn {
     pending: bool,
     /// Where something was drawn (window points).
     hot: Vec<Rect>,
+    /// Where each piece with a spot of its own is (window points).
+    columns: Vec<(Piece, Rect)>,
 }
 
 /// A piece of the overlay, stacked from the corner.
@@ -984,6 +1162,21 @@ enum Block<'a> {
     Row(&'a Member, f32),
     Video(&'a Video),
     Popup(&'a str, &'a str, f32),
+}
+
+impl Block<'_> {
+    /// The piece it belongs to (and is dragged with).
+    fn piece(&self) -> Piece {
+        match self {
+            Block::Game => Piece::Game,
+            Block::Video(_) => Piece::Videos,
+            _ => Piece::Voice,
+        }
+    }
+    /// Unlocked, dragging it moves its piece (buttons on it still click).
+    fn handle(&self) -> bool {
+        matches!(self, Block::Game | Block::Channel(_) | Block::Row(..) | Block::Video(_))
+    }
 }
 
 struct Painter<'a> {
@@ -1056,13 +1249,14 @@ fn cover_uv(tex: egui::Vec2, frame: egui::Vec2) -> Rect {
     }
 }
 
-/// Draws the overlay.
+/// Draws the overlay: each piece in its own spot (or the voice widget's
+/// corner, if it was never dragged).
 fn draw(ui: &mut egui::Ui, v: &View, actions: &mut Vec<Action>) -> Drawn {
     let look = v.look;
     let s = look.scale;
-    let pt = Painter { look, s, g: v.appear, pending: Cell::new(false), unlocked: v.unlocked, hint: v.hint };
     let full = ui.max_rect();
     let width = (300.0 * s).min(full.width());
+    let since = v.since;
     let mut animating = v.appear < 1.0 || (v.hint > 0.0 && v.hint < 1.0);
     let mut next = f32::MAX;
 
@@ -1100,82 +1294,176 @@ fn draw(ui: &mut egui::Ui, v: &View, actions: &mut Vec<Action>) -> Drawn {
     }
 
     let gap = 6.0 * s;
-    let row_h = if look.small { 30.0 } else { 38.0 } * s;
+    let row_h = if look.small { 30.0 } else { 40.0 } * s;
+    // Streams and cameras have a width of their own (their corner drags).
+    let video_w = (if look.video_w > 0.0 { look.video_w } else { VIDEO_W } * s).min(full.width() * 0.9).max(width.min(full.width()));
+    let block_w = |b: &Block| if matches!(b, Block::Video(_)) { video_w } else { width };
     let height = |b: &Block| -> f32 {
         match b {
             Block::Hint => 26.0 * s + gap,
-            Block::Game => 30.0 * s + v.quests.len() as f32 * 26.0 * s + gap,
-            Block::Controls(_) => 62.0 * s + gap,
-            Block::Channel(_) => 20.0 * s,
+            Block::Game => (if v.game.is_some() { 44.0 * s } else { 0.0 }) + v.quests.len() as f32 * 34.0 * s + gap,
+            Block::Controls(_) => 58.0 * s + gap,
+            Block::Channel(_) => 22.0 * s,
             Block::Row(_, vis) => row_h * vis,
-            Block::Video(vid) => (width * 9.0 / 16.0 + gap) * vid.vis,
+            Block::Video(vid) => (video_w * 9.0 / 16.0 + gap) * vid.vis,
             Block::Popup(_, _, age) => popup_height(s, *age),
         }
     };
-    let total: f32 = blocks.iter().map(height).sum();
-    let slide = (1.0 - v.appear) * 18.0 * s * if look.right { 1.0 } else { -1.0 };
-    let left = if look.right { full.right() - width } else { full.left() } + slide;
-    let top = if look.bottom { full.bottom() - total } else { full.top() };
     let p = ui.painter().clone();
     p.rect_filled(full.expand(2.0), 0.0, KEY);
 
-    // Laid out first: unlocked, the call, the game and the videos drag the
-    // overlay around (under the buttons, which still take their clicks).
-    let mut y = top;
-    let rects: Vec<Rect> = blocks
-        .iter()
-        .map(|b| {
-            let r = Rect::from_min_size(pos2(left, y), vec2(width, height(b)));
-            y += r.height();
-            r
-        })
-        .collect();
-    if v.unlocked {
-        let handle = blocks
+    // Each piece with a spot of its own is a column there; the rest stack
+    // in the voice widget's.
+    let column_of = |b: &Block| {
+        let piece = b.piece();
+        if look.places[piece as usize].is_some() {
+            piece
+        } else {
+            Piece::Voice
+        }
+    };
+    let mut hot = Vec::new();
+    let mut columns = Vec::new();
+    let mut pending = false;
+    for col in PIECES {
+        let list: Vec<&Block> = blocks.iter().filter(|b| column_of(b) == col).collect();
+        if list.is_empty() {
+            continue;
+        }
+        let total: f32 = list.iter().map(|b| height(b)).sum();
+        // As wide as its widest piece.
+        let width = list.iter().map(|b| block_w(b)).fold(0.0_f32, f32::max);
+        let (right, bottom, anchor) = match look.places[col as usize] {
+            Some((fx, fy)) => (fx > 0.5, fy > 0.5, full.min + vec2(fx * full.width(), fy * full.height())),
+            None => (
+                look.right,
+                look.bottom,
+                pos2(if look.right { full.right() - MARGIN } else { full.left() + MARGIN }, if look.bottom { full.bottom() - MARGIN } else { full.top() + MARGIN }),
+            ),
+        };
+        let moved = v.drag.filter(|(d, _)| *d == col).map_or(egui::Vec2::ZERO, |(_, m)| m);
+        let left = (if right { anchor.x - width } else { anchor.x } + moved.x).clamp(full.left(), (full.right() - width).max(full.left()));
+        let top = (if bottom { anchor.y - total } else { anchor.y } + moved.y).clamp(full.top(), (full.bottom() - total).max(full.top()));
+        let column = Rect::from_min_size(pos2(left, top), vec2(width, total));
+        columns.push((col, column));
+        let col_look = Look { right, bottom, ..look.clone() };
+        let slide = 0.0;
+
+        // Laid out first: unlocked, each piece drags on its own (under the
+        // buttons, which still take their clicks).
+        let mut y = top;
+        let rects: Vec<Rect> = list
             .iter()
-            .zip(&rects)
-            .filter(|(b, _)| matches!(b, Block::Game | Block::Channel(_) | Block::Row(..) | Block::Video(_)))
-            .map(|(_, r)| *r)
-            .reduce(|a, b| a.union(b));
-        if let Some(handle) = handle {
-            let resp = ui.interact(handle, egui::Id::new("ov_drag"), Sense::drag());
-            if resp.drag_started() {
-                actions.push(Action::DragStart);
+            .map(|b| {
+                // Narrower pieces keep to the column's side nearest the screen's edge.
+                let w = block_w(b);
+                let x = if right { left + width - w } else { left };
+                let r = Rect::from_min_size(pos2(x + slide, y), vec2(w, height(b)));
+                y += r.height();
+                r
+            })
+            .collect();
+        if v.unlocked {
+            for piece in PIECES {
+                let of = |b: &&&Block| b.piece() == piece;
+                let Some(handle) = list.iter().zip(&rects).filter(|(b, _)| of(b) && b.handle()).map(|(_, r)| *r).reduce(|a, b| a.union(b)) else { continue };
+                let resp = ui.interact(handle, egui::Id::new(("ov_drag", piece as u8)), Sense::drag());
+                if resp.drag_started() {
+                    // The whole column when it's the piece's own; else just
+                    // the piece, which leaves the voice widget's corner.
+                    let at = if piece == col { column } else { list.iter().zip(&rects).filter(|(b, _)| of(b)).map(|(_, r)| *r).reduce(|a, b| a.union(b)).unwrap_or(handle) };
+                    actions.push(Action::DragStart(piece, at));
+                } else if resp.dragged() {
+                    actions.push(Action::DragMove(resp.drag_delta()));
+                }
+                if resp.drag_stopped() {
+                    actions.push(Action::DragEnd);
+                }
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+                }
             }
-            if resp.dragged() {
-                actions.push(Action::DragMove);
+        }
+
+        let mut col_hot = Rect::NOTHING;
+        for (i, (b, r)) in list.iter().zip(rects).enumerate() {
+            let stagger = if since < 2.0 { ease((since - i as f32 * 0.05) / EASE) } else { 1.0 };
+            animating |= stagger < 1.0;
+            if stagger <= 0.01 {
+                continue;
             }
-            if resp.drag_stopped() {
-                actions.push(Action::DragEnd);
+            let r = r.translate(vec2((1.0 - stagger) * 18.0 * s * if right { 1.0 } else { -1.0 }, 0.0));
+            let pt = Painter { look: &col_look, s, g: stagger, pending: Cell::new(false), unlocked: v.unlocked, hint: v.hint };
+            let drawn = match b {
+                Block::Hint => Some(draw_hint(ui, &pt, r, actions)),
+                Block::Game => Some(draw_game(ui, &p, &pt, r, v.game.as_ref(), v.quests)),
+                Block::Controls(c) => {
+                    draw_controls(ui, &pt, r, c, actions);
+                    Some(r.shrink2(vec2(0.0, 2.0)))
+                }
+                Block::Channel(name) => {
+                    let x = if right { r.right() } else { r.left() + 2.0 * s };
+                    let anchor = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+                    shadow_text(&p, pos2(x, r.center().y), anchor, &name.to_uppercase(), pt.bold(11.0), pt.fade(TEXT_DIM, 1.0));
+                    // (Dragged by, so it counts as drawn.)
+                    v.unlocked.then_some(r)
+                }
+                Block::Row(m, vis) => draw_row(ui, &pt, r, m, *vis, actions),
+                Block::Video(vid) => {
+                    let tile = draw_video(ui, &pt, r, vid, actions);
+                    if let (true, Some(t)) = (v.unlocked, tile) {
+                        resize_grip(ui, &pt, t, video_w, actions);
+                    }
+                    tile
+                }
+                Block::Popup(t, body, age) => Some(draw_popup(&p, &pt, r, t, body, *age)),
+            };
+            if let Some(d) = drawn {
+                col_hot = col_hot.union(d);
             }
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(if resp.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            hot.extend(drawn);
+            pending |= pt.pending.get();
+        }
+        // Unlocked: each piece's outline, around what it shows, to show it can be moved.
+        let unlock = ui.ctx().animate_bool_with_time(egui::Id::new(("ov_unlock", col as u8)), v.unlocked, 0.2);
+        animating |= unlock > 0.0 && unlock < 1.0;
+        if unlock > 0.01 && col_hot.is_positive() {
+            let dragging = v.drag.is_some_and(|(d, _)| d == col);
+            let outline = col_hot.expand(6.0 * s * unlock);
+            let stroke = Stroke::new(1.5 * s.max(1.0), look.accent.gamma_multiply(unlock * v.appear));
+            if dragging {
+                p.rect_stroke(outline, 10.0 * s, stroke);
+            } else {
+                dashed_round_rect(&p, outline, 10.0 * s, stroke, 6.0 * s, 4.0 * s);
             }
         }
     }
+    Drawn { animating, next, pending, hot, columns }
+}
 
-    let mut hot = Vec::new();
-    for (b, r) in blocks.iter().zip(rects) {
-        let drawn = match b {
-            Block::Hint => Some(draw_hint(ui, &pt, r, actions)),
-            Block::Game => Some(draw_game(&p, &pt, r, v.game.as_ref(), v.quests)),
-            Block::Controls(c) => {
-                draw_controls(ui, &pt, r, c, actions);
-                Some(r.shrink2(vec2(0.0, 2.0)))
-            }
-            Block::Channel(name) => {
-                let x = if look.right { r.right() } else { r.left() + 2.0 * s };
-                let anchor = if look.right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-                shadow_text(&p, pos2(x, r.center().y), anchor, &name.to_uppercase(), pt.bold(11.0), pt.fade(Color32::from_gray(220), 1.0));
-                None
-            }
-            Block::Row(m, vis) => draw_row(ui, &pt, r, m, *vis, actions),
-            Block::Video(vid) => draw_video(ui, &pt, r, vid, actions),
-            Block::Popup(t, body, age) => Some(draw_popup(&p, &pt, r, t, body, *age)),
-        };
-        hot.extend(drawn);
-    }
-    Drawn { animating, next, pending: pt.pending.get(), hot }
+// Discord's overlay colours.
+const TEXT: Color32 = Color32::from_rgb(0xf2, 0xf3, 0xf5);
+const TEXT_DIM: Color32 = Color32::from_rgb(0xb5, 0xba, 0xc1);
+const TEXT_MUTED: Color32 = Color32::from_rgb(0x94, 0x9b, 0xa4);
+const RED_ICON: Color32 = Color32::from_rgb(0xf2, 0x3f, 0x43);
+const EDGE: Color32 = Color32::from_rgb(0x3f, 0x41, 0x47);
+
+/// A rounded rectangle's outline in dashes (the unlocked overlay's pieces).
+fn dashed_round_rect(p: &egui::Painter, r: Rect, round: f32, stroke: Stroke, dash: f32, gap: f32) {
+    let mut pts = Vec::new();
+    let corner = |c: Pos2, from: f32, pts: &mut Vec<Pos2>| {
+        for i in 0..=6 {
+            let t = from + i as f32 / 6.0 * std::f32::consts::FRAC_PI_2;
+            pts.push(c + vec2(t.cos(), t.sin()) * round);
+        }
+    };
+    use std::f32::consts::PI;
+    corner(pos2(r.right() - round, r.top() + round), -PI / 2.0, &mut pts);
+    corner(pos2(r.right() - round, r.bottom() - round), 0.0, &mut pts);
+    corner(pos2(r.left() + round, r.bottom() - round), PI / 2.0, &mut pts);
+    corner(pos2(r.left() + round, r.top() + round), PI, &mut pts);
+    pts.push(pts[0]);
+    p.extend(egui::Shape::dashed_line(&pts, stroke, dash, gap));
 }
 
 fn draw_hint(ui: &mut egui::Ui, pt: &Painter, r: Rect, actions: &mut Vec<Action>) -> Rect {
@@ -1183,81 +1471,120 @@ fn draw_hint(ui: &mut egui::Ui, pt: &Painter, r: Rect, actions: &mut Vec<Action>
     let unlocked = pt.unlocked;
     let a = if unlocked { 1.0 } else { pt.hint };
     let key = &pt.look.lock_name;
-    let text = if unlocked {
-        crate::i18n::trf("Overlay unlocked · drag to move · {key} to lock", &[("key", key)])
-    } else {
-        crate::i18n::trf("{key} to unlock the overlay", &[("key", key)])
-    };
     let p = ui.painter().clone();
     let font = pt.font(12.0);
-    let w = p.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).size().x + 22.0 * s;
+    let (lead, text) = if unlocked {
+        (crate::i18n::tr("Overlay unlocked").to_string(), crate::i18n::trf("drag to move · {key} to lock", &[("key", key)]))
+    } else {
+        (String::new(), crate::i18n::trf("{key} to unlock the overlay", &[("key", key)]))
+    };
+    let lead_w = if lead.is_empty() { 0.0 } else { p.layout_no_wrap(lead.clone(), pt.bold(12.0), Color32::WHITE).size().x + 8.0 * s };
+    let w = lead_w + p.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE).size().x + 30.0 * s;
+    // Grows out from its corner.
+    let w = w * (0.85 + 0.15 * a);
     let x = if pt.look.right { r.right() - w } else { r.left() };
     let pill = Rect::from_min_size(pos2(x, r.top()), vec2(w, 24.0 * s));
-    p.rect(pill, pill.height() / 2.0, pt.glass(a), Stroke::new(1.0_f32, pt.fade(pt.look.accent, a * if unlocked { 0.9 } else { 0.4 })));
-    p.text(pill.center(), Align2::CENTER_CENTER, text, font, pt.fade(Color32::WHITE, a));
-    if unlocked && ui.interact(pill, egui::Id::new("ov_lock"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    let resp = unlocked.then(|| ui.interact(pill, egui::Id::new("ov_lock"), Sense::click()));
+    let hover = ui.ctx().animate_bool_with_time(egui::Id::new("ov_lock_h"), resp.as_ref().is_some_and(|r| r.hovered()), 0.12);
+    p.rect(pill, 6.0 * s, pt.glass(a * (1.0 + 0.25 * hover)), Stroke::new(1.0_f32, pt.fade(if unlocked { pt.look.accent } else { EDGE }, a)));
+    let dot = pos2(pill.left() + 12.0 * s, pill.center().y);
+    p.circle_filled(dot, 3.5 * s, pt.fade(if unlocked { pt.look.accent } else { TEXT_MUTED }, a));
+    let mut x = pill.left() + 21.0 * s;
+    if !lead.is_empty() {
+        p.text(pos2(x, pill.center().y), Align2::LEFT_CENTER, &lead, pt.bold(12.0), pt.fade(TEXT, a));
+        x += lead_w;
+    }
+    p.text(pos2(x, pill.center().y), Align2::LEFT_CENTER, text, font, pt.fade(TEXT_DIM, a));
+    if resp.is_some_and(|r| r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()) {
         actions.push(Action::Lock);
     }
     pill
 }
 
-fn draw_game(p: &egui::Painter, pt: &Painter, r: Rect, game: Option<&(String, i64)>, quests: &[QuestLine]) -> Rect {
+/// What you're playing (Discord's "Now Playing") and your quests' progress.
+fn draw_game(ui: &egui::Ui, p: &egui::Painter, pt: &Painter, r: Rect, game: Option<&(String, i64)>, quests: &[QuestLine]) -> Rect {
     let s = pt.s;
     let mut y = r.top();
     let mut drawn = Rect::NOTHING;
+    let w = 236.0 * s;
+    let x = if pt.look.right { r.right() - w } else { r.left() };
     if let Some((name, started)) = game {
         let mins = (chrono::Utc::now().timestamp_millis() - started).max(0) / 60_000;
         let elapsed = if mins >= 60 { format!("{}h {}m", mins / 60, mins % 60) } else { format!("{mins}m") };
-        let name = fit(p, name, &pt.bold(13.0), 180.0 * s);
-        let nw = p.layout_no_wrap(name.clone(), pt.bold(13.0), Color32::WHITE).size().x;
-        let ew = p.layout_no_wrap(elapsed.clone(), pt.font(12.0), Color32::WHITE).size().x;
-        let w = 30.0 * s + nw + 8.0 * s + ew + 12.0 * s;
-        let x = if pt.look.right { r.right() - w } else { r.left() };
-        let pill = Rect::from_min_size(pos2(x, y), vec2(w, 26.0 * s));
-        p.rect_filled(pill, pill.height() / 2.0, pt.glass(1.0));
-        p.circle_filled(pos2(pill.left() + 15.0 * s, pill.center().y), 4.5 * s, pt.fade(SPEAKING, 1.0));
-        p.text(pos2(pill.left() + 26.0 * s, pill.center().y), Align2::LEFT_CENTER, &name, pt.bold(13.0), pt.fade(Color32::WHITE, 1.0));
-        p.text(pos2(pill.left() + 26.0 * s + nw + 8.0 * s, pill.center().y), Align2::LEFT_CENTER, &elapsed, pt.font(12.0), pt.fade(Color32::from_gray(170), 1.0));
-        drawn = drawn.union(pill);
-        y += 30.0 * s;
+        let card = Rect::from_min_size(pos2(x, y), vec2(w, 40.0 * s));
+        p.rect(card, 8.0 * s, pt.glass(1.0), Stroke::new(1.0_f32, pt.fade(EDGE, 0.7)));
+        let icon = Rect::from_min_size(card.min + vec2(6.0 * s, 6.0 * s), vec2(28.0 * s, 28.0 * s));
+        p.rect_filled(icon, 6.0 * s, pt.fade(SPEAKING, 1.0));
+        p.text(icon.center(), Align2::CENTER_CENTER, crate::style::icon::GAME_CONTROLLER, icon_font(15.0 * s), pt.fade(Color32::WHITE, 1.0));
+        let tx = icon.right() + 9.0 * s;
+        let room = card.right() - tx - 8.0 * s;
+        p.text(pos2(tx, card.top() + 13.0 * s), Align2::LEFT_CENTER, crate::i18n::tr("NOW PLAYING"), pt.bold(9.5), pt.fade(TEXT_MUTED, 1.0));
+        let ew = p.layout_no_wrap(elapsed.clone(), pt.font(11.5), Color32::WHITE).size().x;
+        let name = fit(p, name, &pt.bold(13.0), room - ew - 8.0 * s);
+        p.text(pos2(tx, card.top() + 28.0 * s), Align2::LEFT_CENTER, &name, pt.bold(13.0), pt.fade(TEXT, 1.0));
+        p.text(pos2(card.right() - 9.0 * s, card.top() + 28.0 * s), Align2::RIGHT_CENTER, &elapsed, pt.font(11.5), pt.fade(TEXT_MUTED, 1.0));
+        drawn = drawn.union(card);
+        y += 44.0 * s;
     }
     for q in quests {
-        let w = 220.0 * s;
-        let x = if pt.look.right { r.right() - w } else { r.left() };
-        let pill = Rect::from_min_size(pos2(x, y), vec2(w, 22.0 * s));
-        p.rect_filled(pill, 8.0 * s, pt.glass(1.0));
-        let label = fit(p, &format!("{} · {:.0}%", q.name, q.progress * 100.0), &pt.font(11.0), w - 20.0 * s);
-        p.text(pos2(pill.left() + 10.0 * s, pill.top() + 8.0 * s), Align2::LEFT_CENTER, label, pt.font(11.0), pt.fade(Color32::from_gray(225), 1.0));
-        let track = Rect::from_min_max(pos2(pill.left() + 10.0 * s, pill.bottom() - 6.0 * s), pos2(pill.right() - 10.0 * s, pill.bottom() - 3.5 * s));
-        p.rect_filled(track, 2.0, pt.fade(Color32::from_white_alpha(45), 1.0));
-        p.rect_filled(Rect::from_min_max(track.min, pos2(track.left() + track.width() * q.progress.clamp(0.0, 1.0), track.bottom())), 2.0, pt.fade(pt.look.accent, 1.0));
-        drawn = drawn.union(pill);
-        y += 26.0 * s;
+        let card = Rect::from_min_size(pos2(x, y), vec2(w, 30.0 * s));
+        p.rect(card, 8.0 * s, pt.glass(1.0), Stroke::new(1.0_f32, pt.fade(EDGE, 0.7)));
+        let pct = format!("{:.0}%", q.progress * 100.0);
+        let pw = p.layout_no_wrap(pct.clone(), pt.bold(11.0), Color32::WHITE).size().x;
+        let label = fit(p, &q.name, &pt.font(11.0), w - pw - 30.0 * s);
+        p.text(pos2(card.left() + 10.0 * s, card.top() + 11.0 * s), Align2::LEFT_CENTER, label, pt.font(11.0), pt.fade(TEXT_DIM, 1.0));
+        p.text(pos2(card.right() - 10.0 * s, card.top() + 11.0 * s), Align2::RIGHT_CENTER, pct, pt.bold(11.0), pt.fade(TEXT, 1.0));
+        let track = Rect::from_min_max(pos2(card.left() + 10.0 * s, card.bottom() - 9.0 * s), pos2(card.right() - 10.0 * s, card.bottom() - 5.0 * s));
+        p.rect_filled(track, 2.0 * s, pt.fade(Color32::from_rgb(0x2e, 0x30, 0x35), 1.0));
+        // The bar fills to its new value rather than jumping.
+        let shown = ui.ctx().animate_value_with_time(egui::Id::new(("ov_quest", q.name.as_str())), q.progress.clamp(0.0, 1.0), 0.6);
+        if shown > 0.0 {
+            p.rect_filled(Rect::from_min_max(track.min, pos2(track.left() + track.width() * shown, track.bottom())), 2.0 * s, pt.fade(pt.look.accent, 1.0));
+        }
+        drawn = drawn.union(card);
+        y += 34.0 * s;
     }
     drawn
 }
 
-/// A round overlay button with a hover glow; true when clicked.
+/// A round overlay button with a hover lift; true when clicked.
 fn round_button(ui: &mut egui::Ui, pt: &Painter, center: Pos2, glyph: &str, label: &str, fill: Color32, fg: Color32, id: &str) -> bool {
     let s = pt.s;
     let rect = Rect::from_center_size(center, vec2(40.0 * s, 40.0 * s));
     let resp = ui.interact(rect, egui::Id::new(("ov_btn", id)), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(egui::Id::new(("ov_btn_h", id)), resp.hovered(), 0.12);
+    let press = ui.ctx().animate_bool_with_time(egui::Id::new(("ov_btn_p", id)), resp.is_pointer_button_down_on(), 0.06);
     let p = ui.painter();
-    p.circle_filled(center, 20.0 * s * (1.0 + 0.06 * hover), fill.lerp_to_gamma(Color32::WHITE, 0.12 * hover));
-    p.text(center, Align2::CENTER_CENTER, glyph, icon_font(17.0 * s), fg);
-    shadow_text(p, center + vec2(0.0, 30.0 * s), Align2::CENTER_CENTER, label, pt.font(10.5), pt.fade(Color32::from_gray(220), 1.0));
+    let r = 19.0 * s * (1.0 + 0.06 * hover - 0.06 * press);
+    p.circle(center, r, fill.lerp_to_gamma(Color32::WHITE, 0.1 * hover), Stroke::new(1.0_f32, EDGE.gamma_multiply(pt.g)));
+    p.text(center, Align2::CENTER_CENTER, glyph, icon_font(16.0 * s), fg);
+    // Its name, under it, while hovered.
+    if hover > 0.01 {
+        let font = pt.font(10.5);
+        let w = p.layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE).size().x + 12.0 * s;
+        let tip = Rect::from_center_size(center + vec2(0.0, (24.0 + 6.0 * hover) * s), vec2(w * (0.8 + 0.2 * hover), 16.0 * s));
+        p.rect_filled(tip, 4.0 * s, Color32::from_rgb(0x11, 0x12, 0x14));
+        if hover > 0.6 {
+            p.text(tip.center(), Align2::CENTER_CENTER, label, font, TEXT);
+        }
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn draw_controls(ui: &mut egui::Ui, pt: &Painter, r: Rect, c: &Controls, actions: &mut Vec<Action>) {
     let s = pt.s;
-    let dark = pt.glass(1.2);
+    let dark = pt.glass(1.3);
     let white = Color32::WHITE;
-    let step = 54.0 * s;
+    let step = 48.0 * s;
     let n = 5.0;
-    let x0 = if pt.look.right { r.right() - step * n + step / 2.0 } else { r.left() + step / 2.0 - 4.0 * s };
-    let cy = r.top() + 22.0 * s;
+    let tray = if pt.look.right {
+        Rect::from_min_size(pos2(r.right() - step * n - 8.0 * s, r.top()), vec2(step * n + 8.0 * s, 52.0 * s))
+    } else {
+        Rect::from_min_size(r.min, vec2(step * n + 8.0 * s, 52.0 * s))
+    };
+    ui.painter().rect(tray, 12.0 * s, pt.glass(1.0), Stroke::new(1.0_f32, pt.fade(EDGE, 0.8)));
+    let x0 = tray.left() + 4.0 * s + step / 2.0;
+    let cy = tray.center().y;
     let at = |i: f32| pos2(x0 + step * i, cy);
     let red = |on: bool| if on { DANGER } else { dark };
     if round_button(ui, pt, at(0.0), MIC, if c.muted { "Unmute" } else { "Mute" }, red(c.muted), white, "mute") {
@@ -1283,65 +1610,88 @@ fn draw_controls(ui: &mut egui::Ui, pt: &Painter, r: Rect, c: &Controls, actions
     }
 }
 
-/// One person in the call; where it was drawn.
+/// One person in the call, as Discord's voice widget shows them: the avatar
+/// (a green ring while they talk) and a label with their name and their
+/// mute, deafen and LIVE marks. Where it was drawn.
 fn draw_row(ui: &mut egui::Ui, pt: &Painter, r: Rect, m: &Member, vis: f32, actions: &mut Vec<Action>) -> Option<Rect> {
     let s = pt.s;
     if vis <= 0.01 {
         return None;
     }
     let small = pt.look.small;
+    let right = pt.look.right;
     let a = vis;
-    let talk = ui.ctx().animate_bool_with_time(egui::Id::new(("ov_talk", m.id)), m.speaking, 0.14);
-    let base = if small { 11.0 } else { 15.0 } * s;
-    let rad = base * (1.0 + 0.05 * talk);
+    let ctx = ui.ctx().clone();
+    let talk = ctx.animate_bool_with_time(egui::Id::new(("ov_talk", m.id)), m.speaking, 0.12);
+    let base = if small { 12.0 } else { 16.0 } * s;
+    let rad = base * (1.0 + 0.04 * talk);
     // Slides in from the side it's anchored to.
-    let slide = (1.0 - vis) * 16.0 * s * if pt.look.right { 1.0 } else { -1.0 };
+    let dir = if right { 1.0 } else { -1.0 };
+    let slide = (1.0 - vis) * 22.0 * s * dir;
     let cy = r.center().y;
-    let cx = if pt.look.right { r.right() - base - 2.0 * s } else { r.left() + base + 2.0 * s } + slide;
+    let cx = if right { r.right() - base - 4.0 * s } else { r.left() + base + 4.0 * s } + slide;
     let c = pos2(cx, cy);
     let p = ui.painter().clone();
     let avatar = Rect::from_center_size(c, vec2(rad * 2.0, rad * 2.0));
-    let mut drawn = avatar.expand(avatar.width() * 0.1);
+    let mut drawn = avatar.expand(4.0 * s);
 
-    // The name pill beside the avatar (Display names: always, only while
-    // talking, or never; a LIVE badge stays either way).
+    // The label: unfolds from the avatar when names show only while talking.
     let name_a = match pt.look.names {
         Names::Always => 1.0,
         Names::Speaking => talk,
         Names::Never => 0.0,
     };
-    let name_font = if m.speaking { pt.bold(if small { 12.0 } else { 13.0 }) } else { pt.font(if small { 12.0 } else { 13.0 }) };
-    let pill_h = if small { 18.0 } else { 22.0 } * s;
-    let name = if name_a > 0.01 { fit(&p, &m.name, &name_font, 170.0 * s) } else { String::new() };
-    let tw = if name.is_empty() { 0.0 } else { p.layout_no_wrap(name.clone(), name_font.clone(), Color32::WHITE).size().x + 18.0 * s };
-    let live_w = if m.streaming { 36.0 * s } else { 0.0 };
-    let pw = tw + live_w + if tw == 0.0 && m.streaming { 2.0 * s } else { 0.0 };
-    if pw > 0.0 {
-        let px = if pt.look.right { c.x - base - 7.0 * s - pw } else { c.x + base + 7.0 * s };
-        let pill = Rect::from_min_size(pos2(px, cy - pill_h / 2.0), vec2(pw, pill_h));
-        if tw > 0.0 {
-            p.rect_filled(pill, pill.height() / 2.0, pt.glass(a * name_a * (0.75 + 0.25 * talk)));
-            let text_col = Color32::from_gray(200).lerp_to_gamma(Color32::WHITE, talk);
-            p.text(pos2(pill.left() + 9.0 * s, cy), Align2::LEFT_CENTER, &name, name_font, pt.fade(text_col, a * name_a));
+    let font = if small { pt.font(12.0) } else { FontId::new(13.5 * s, egui::FontFamily::Name(crate::style::MEDIUM.into())) };
+    let name = if name_a > 0.01 { fit(&p, &m.name, &font, 160.0 * s) } else { String::new() };
+    let name_w = if name.is_empty() { 0.0 } else { p.layout_no_wrap(name.clone(), font.clone(), Color32::WHITE).size().x };
+    let icons: Vec<&str> = if m.deafened {
+        vec![crate::style::icon::DEAFENED]
+    } else if m.muted {
+        vec![crate::style::icon::MIC_OFF]
+    } else {
+        Vec::new()
+    };
+    let icon_w = 16.0 * s;
+    let live_w = if m.streaming { 34.0 * s } else { 0.0 };
+    let pad = 8.0 * s;
+    let inner = name_w * name_a + icons.len() as f32 * icon_w + live_w + if name_w > 0.0 && (live_w > 0.0 || !icons.is_empty()) { 5.0 * s * name_a } else { 0.0 };
+    if inner > 0.5 {
+        let lw = inner + 2.0 * pad;
+        let lh = if small { 20.0 } else { 24.0 } * s;
+        let lx = if right { c.x - base - 6.0 * s - lw } else { c.x + base + 6.0 * s };
+        let label = Rect::from_min_size(pos2(lx, cy - lh / 2.0), vec2(lw, lh));
+        let hovered = pt.unlocked && ui.rect_contains_pointer(label.union(avatar));
+        let hover = ctx.animate_bool_with_time(egui::Id::new(("ov_row_h", m.id)), hovered, 0.12);
+        p.rect(label, 5.0 * s, pt.glass(a * (1.0 + 0.25 * hover)), Stroke::new(1.0_f32, pt.fade(EDGE.lerp_to_gamma(SPEAKING, talk * 0.6), a)));
+        let clip = p.with_clip_rect(label.shrink(1.0));
+        let mut x = label.left() + pad;
+        if name_w > 0.0 {
+            let col = TEXT_DIM.lerp_to_gamma(Color32::WHITE, talk);
+            clip.text(pos2(x, cy), Align2::LEFT_CENTER, &name, font, pt.fade(col, a));
+            x += name_w * name_a + if live_w > 0.0 || !icons.is_empty() { 5.0 * s * name_a } else { 0.0 };
+        }
+        for g in &icons {
+            clip.text(pos2(x + icon_w / 2.0, cy), Align2::CENTER_CENTER, *g, icon_font(13.0 * s), pt.fade(RED_ICON, a));
+            x += icon_w;
         }
         if m.streaming {
-            let badge = Rect::from_min_size(pos2(pill.right() - live_w + 2.0 * s, cy - 7.5 * s), vec2(live_w - 8.0 * s, 15.0 * s));
+            let badge = Rect::from_min_size(pos2(x + 2.0 * s, cy - 8.0 * s), vec2(live_w - 4.0 * s, 16.0 * s));
             let resp = ui.interact(badge.expand(3.0), egui::Id::new(("ov_live", m.id)), Sense::click());
             let fill = if m.watching { pt.look.accent } else { LIVE };
-            p.rect_filled(badge, 4.0 * s, pt.fade(fill, a));
-            p.text(badge.center(), Align2::CENTER_CENTER, "LIVE", pt.bold(9.5), pt.fade(Color32::WHITE, a));
-            if pt.unlocked && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            clip.rect_filled(badge, 4.0 * s, pt.fade(fill, a));
+            clip.text(badge.center(), Align2::CENTER_CENTER, "LIVE", pt.bold(9.5), pt.fade(Color32::WHITE, a));
+            if pt.unlocked && resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if m.watching { "Stop watching" } else { "Watch stream" }).clicked() {
                 actions.push(if m.watching { Action::StopWatch(m.id) } else { Action::Watch(m.id) });
             }
         }
-        drawn = drawn.union(pill);
+        drawn = drawn.union(label);
     }
 
     // The avatar: its colour and initial until the picture loads. An
     // animated one moves only while they talk.
     p.circle_filled(c, rad, pt.fade(m.color, a));
     let initial = m.name.chars().next().map(|ch| ch.to_uppercase().to_string()).unwrap_or_default();
-    p.text(c, Align2::CENTER_CENTER, initial, pt.bold(if small { 10.0 } else { 12.0 }), pt.fade(Color32::WHITE, a));
+    p.text(c, Align2::CENTER_CENTER, initial, pt.bold(if small { 10.0 } else { 13.0 }), pt.fade(Color32::WHITE, a));
     let uri = match (&m.avatar_gif, m.speaking) {
         (Some(gif), true) => crate::ui::anim(gif),
         _ => m.avatar.clone(),
@@ -1349,22 +1699,15 @@ fn draw_row(ui: &mut egui::Ui, pt: &Painter, r: Rect, m: &Member, vis: f32, acti
     if !uri.is_empty() {
         pt.image(ui, &uri, avatar, rad, a);
     }
-    let p = ui.painter();
+    // Talking: Discord's green ring, a gap away (it grows in rather than
+    // fading, which over the see-through colour would show as a dark ring).
     if talk > 0.01 {
-        p.circle_stroke(c, rad + 2.5 * s, Stroke::new(if small { 2.0 } else { 2.5 } * s, pt.fade(SPEAKING, a * talk)));
+        let w = if small { 2.0 } else { 2.5 } * s * talk;
+        ui.painter().circle_stroke(c, rad + 2.0 * s + w / 2.0, Stroke::new(w, pt.fade(SPEAKING, a)));
     }
     // Their avatar decoration, around it (moving while they talk).
     if let Some(asset) = &m.deco {
         pt.image(ui, &crate::ui::decoration_asset_uri(asset, m.speaking), avatar.expand(avatar.width() * 0.1), 0.0, a);
-    }
-    if m.muted || m.deafened {
-        let b = c + vec2(rad * 0.72, rad * 0.72);
-        let br = if small { 6.0 } else { 7.5 } * s;
-        let p = ui.painter();
-        p.circle_filled(b, br, pt.fade(Color32::from_rgb(16, 17, 20), a));
-        p.circle_filled(b, br - 1.0 * s, pt.fade(DANGER, a));
-        let glyph = if m.deafened { crate::style::icon::DEAFENED } else { crate::style::icon::MIC_OFF };
-        p.text(b, Align2::CENTER_CENTER, glyph, icon_font(br * 1.15), pt.fade(Color32::WHITE, a));
     }
     Some(drawn)
 }
@@ -1376,40 +1719,45 @@ fn draw_video(ui: &mut egui::Ui, pt: &Painter, r: Rect, vid: &Video, actions: &m
         return None;
     }
     let h = r.width() * 9.0 / 16.0;
-    // Eases in: a touch smaller and see-through at first.
+    // Eases in: grows from a touch smaller.
     let full = Rect::from_min_size(r.min, vec2(r.width(), h));
-    let tile = Rect::from_center_size(full.center(), full.size() * (0.92 + 0.08 * a));
-    let round = 10.0 * s;
+    let hovered = pt.unlocked && ui.rect_contains_pointer(full);
+    let hover = ui.ctx().animate_bool_with_time(egui::Id::new(("ov_vid_h", vid.key.as_str())), hovered, 0.15);
+    let tile = Rect::from_center_size(full.center(), full.size() * (0.9 + 0.1 * a));
+    let round = 8.0 * s;
     let p = ui.painter().clone();
-    p.rect_filled(tile, round, pt.glass(a));
+    p.rect_filled(tile, round, pt.glass(a * 1.3));
     let uv = cover_uv(vid.tex.size_vec2(), tile.size());
     egui::Image::from_texture(egui::load::SizedTexture::new(vid.tex.id(), vid.tex.size_vec2()))
         .uv(uv)
         .rounding(round)
         .tint(Color32::WHITE.gamma_multiply(a * pt.g))
         .paint_at(ui, tile);
-    let talk = ui.ctx().animate_bool_with_time(egui::Id::new(("ov_vid_talk", vid.key.as_str())), vid.speaking, 0.14);
-    let border = Color32::from_white_alpha(28).lerp_to_gamma(SPEAKING, talk);
-    p.rect_stroke(tile, round, Stroke::new(1.0 + 1.5 * talk, pt.fade(border, a)));
+    let talk = ui.ctx().animate_bool_with_time(egui::Id::new(("ov_vid_talk", vid.key.as_str())), vid.speaking, 0.12);
+    let border = EDGE.lerp_to_gamma(SPEAKING, talk).lerp_to_gamma(pt.look.accent, hover * (1.0 - talk));
+    p.rect_stroke(tile, round, Stroke::new((1.0 + 1.5 * talk.max(hover)) * s.max(1.0), pt.fade(border, a)));
     // The name, bottom left; LIVE, top left.
-    let font = pt.font(11.5);
-    let label = fit(&p, &vid.label, &font, tile.width() - 30.0 * s);
-    let lw = p.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE).size().x + 14.0 * s;
+    let font = FontId::new(12.0 * s, egui::FontFamily::Name(crate::style::MEDIUM.into()));
+    let label = fit(&p, &vid.label, &font, tile.width() - 40.0 * s);
+    let mic = vid.speaking;
+    let lw = p.layout_no_wrap(label.clone(), font.clone(), Color32::WHITE).size().x + 16.0 * s;
     let lp = Rect::from_min_size(pos2(tile.left() + 6.0 * s, tile.bottom() - 26.0 * s), vec2(lw, 20.0 * s));
-    p.rect_filled(lp, 10.0 * s, pt.glass(a * 1.1));
-    p.text(lp.center(), Align2::CENTER_CENTER, label, font, pt.fade(Color32::WHITE, a));
+    p.rect_filled(lp, 4.0 * s, pt.fade(Color32::from_rgb(0x11, 0x12, 0x14), a));
+    p.text(lp.center(), Align2::CENTER_CENTER, label, font, pt.fade(if mic { Color32::WHITE } else { TEXT }, a));
     if vid.live {
         let b = Rect::from_min_size(tile.left_top() + vec2(6.0 * s, 6.0 * s), vec2(34.0 * s, 16.0 * s));
         p.rect_filled(b, 4.0 * s, pt.fade(LIVE, a));
         p.text(b.center(), Align2::CENTER_CENTER, "LIVE", pt.bold(9.5), pt.fade(Color32::WHITE, a));
-        // Unlocked: × closes the stream.
+        // Unlocked: × closes the stream (shown while the tile is hovered).
         if let (true, Some(streamer)) = (pt.unlocked, vid.streamer) {
-            let x = Rect::from_center_size(tile.right_top() + vec2(-16.0 * s, 16.0 * s), vec2(22.0 * s, 22.0 * s));
+            let show = hover.max(0.35);
+            let x = Rect::from_center_size(tile.right_top() + vec2(-16.0 * s, 16.0 * s), vec2(24.0 * s, 24.0 * s));
             let resp = ui.interact(x, egui::Id::new(("ov_vid_close", vid.key.as_str())), Sense::click());
+            let over = ui.ctx().animate_bool_with_time(egui::Id::new(("ov_vid_close_h", vid.key.as_str())), resp.hovered(), 0.1);
             let p = ui.painter();
-            p.circle_filled(x.center(), 11.0 * s, pt.glass(1.3));
-            p.text(x.center(), Align2::CENTER_CENTER, "×", pt.bold(14.0), Color32::WHITE);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            p.circle(x.center(), 11.0 * s * (0.85 + 0.15 * show), Color32::from_rgb(0x11, 0x12, 0x14).lerp_to_gamma(DANGER, over), Stroke::new(1.0_f32, EDGE));
+            p.text(x.center(), Align2::CENTER_CENTER, crate::style::icon::CLOSE, icon_font(10.0 * s), Color32::WHITE);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Stop watching").clicked() {
                 actions.push(Action::StopWatch(streamer));
             }
         }
@@ -1417,21 +1765,90 @@ fn draw_video(ui: &mut egui::Ui, pt: &Painter, r: Rect, vid: &Video, actions: &m
     Some(tile)
 }
 
+/// Unlocked: the corner of a stream that drags to resize it (keeping 16:9).
+/// It sits on the corner away from where the piece is pinned, so it follows
+/// the pointer.
+fn resize_grip(ui: &mut egui::Ui, pt: &Painter, tile: Rect, video_w: f32, actions: &mut Vec<Action>) {
+    let s = pt.s;
+    let (right, bottom) = (pt.look.right, pt.look.bottom);
+    // The free corner (the pinned one stays put while it resizes); the
+    // bottom one when the top is free too, clear of LIVE and the ×.
+    let x = if right { tile.left() } else { tile.right() };
+    let y = if bottom { tile.top() } else { tile.bottom() };
+    let size = 22.0 * s;
+    let inward = vec2(if right { 1.0 } else { -1.0 }, if bottom { 1.0 } else { -1.0 });
+    let grip = Rect::from_center_size(pos2(x, y) + inward * (size / 2.0 - 2.0), vec2(size, size));
+    let id = egui::Id::new("ov_video_resize");
+    let resp = ui.interact(grip, id, Sense::drag());
+    let lit = ui.ctx().animate_bool_with_time(id.with("lit"), resp.hovered() || resp.dragged(), 0.12);
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        // Outward is away from the pinned corner; whichever way moved more
+        // decides (vertical moves count at 16:9).
+        let (dx, dy) = (d.x * -inward.x, d.y * -inward.y * 16.0 / 9.0);
+        let grow = if dx.abs() >= dy.abs() { dx } else { dy };
+        let w = ((video_w + grow) / s).clamp(*VIDEO_W_RANGE.start(), *VIDEO_W_RANGE.end());
+        actions.push(Action::ResizeVideos(w));
+    }
+    if resp.drag_stopped() {
+        actions.push(Action::ResizeEnd);
+    }
+    if resp.hovered() || resp.dragged() {
+        let diagonal = right == bottom;
+        ui.ctx().set_cursor_icon(if diagonal { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw });
+    }
+    // Three short diagonal lines in the corner, brighter under the pointer.
+    let p = ui.painter();
+    let c = Color32::WHITE.gamma_multiply(0.55 + 0.45 * lit);
+    let corner = pos2(x, y) + inward * 5.0 * s;
+    p.circle_filled(corner + inward * 7.0 * s, 11.0 * s, Color32::from_rgb(0x11, 0x12, 0x14).lerp_to_gamma(pt.look.accent, 0.6 * lit).gamma_multiply(0.85));
+    for k in 1..=3 {
+        let o = k as f32 * 4.0 * s;
+        p.line_segment([corner + vec2(o * inward.x, 0.0), corner + vec2(0.0, o * inward.y)], Stroke::new(1.5_f32 * s.max(1.0), c));
+    }
+}
+
+/// A message, as Discord's overlay shows one: who, where, and what they
+/// said, with a bar running down the time it stays.
 fn draw_popup(p: &egui::Painter, pt: &Painter, r: Rect, title: &str, body: &str, age: f32) -> Rect {
     let s = pt.s;
-    let tin = ease(age / 0.3);
-    let tout = ease(((POPUP.as_secs_f32() - age) / 0.45).clamp(0.0, 1.0));
+    let life = POPUP.as_secs_f32();
+    let tin = ease(age / 0.32);
+    let tout = ease(((life - age) / 0.4).clamp(0.0, 1.0));
+    let dir = if pt.look.right { 1.0 } else { -1.0 };
+    // In from the side, and back out the same way.
+    let slide = ((1.0 - tin) * 30.0 + (1.0 - tout) * 30.0) * s * dir;
+    let card = Rect::from_min_size(pos2(r.left() + slide, r.top()), vec2(r.width(), 58.0 * s));
     let a = tin.min(tout);
-    let slide = (1.0 - tin) * 26.0 * s * if pt.look.right { 1.0 } else { -1.0 };
-    let card = Rect::from_min_size(pos2(r.left() + slide, r.top()), vec2(r.width(), 54.0 * s));
     if a <= 0.01 {
         return card;
     }
-    p.rect(card, 10.0 * s, pt.glass(a * 1.15), Stroke::new(1.0_f32, pt.fade(Color32::from_white_alpha(22), a)));
-    p.rect_filled(Rect::from_min_size(card.min + vec2(0.0, 10.0 * s), vec2(3.0 * s, card.height() - 20.0 * s)), 2.0, pt.fade(pt.look.accent, a));
-    let w = card.width() - 24.0 * s;
-    p.text(pos2(card.left() + 12.0 * s, card.top() + 17.0 * s), Align2::LEFT_CENTER, fit(p, title, &pt.bold(12.5), w), pt.bold(12.5), pt.fade(Color32::WHITE, a));
-    p.text(pos2(card.left() + 12.0 * s, card.top() + 36.0 * s), Align2::LEFT_CENTER, fit(p, body, &pt.font(12.0), w), pt.font(12.0), pt.fade(Color32::from_gray(200), a));
+    p.rect(card, 8.0 * s, pt.glass(a * 1.2), Stroke::new(1.0_f32, pt.fade(EDGE, a)));
+    // "Name (#channel, Server)": the name, and where, dimmer.
+    let (who, place) = match title.find(" (#") {
+        Some(i) if title.ends_with(')') => (&title[..i], Some(&title[i + 2..title.len() - 1])),
+        _ => (title, None),
+    };
+    let av = pos2(card.left() + 24.0 * s, card.top() + 25.0 * s);
+    p.circle_filled(av, 15.0 * s, pt.fade(pt.look.accent, a));
+    let initial = who.chars().next().map(|ch| ch.to_uppercase().to_string()).unwrap_or_default();
+    p.text(av, Align2::CENTER_CENTER, initial, pt.bold(13.0), pt.fade(Color32::WHITE, a));
+    let tx = card.left() + 47.0 * s;
+    let w = card.right() - tx - 10.0 * s;
+    let who = fit(p, who, &pt.bold(13.0), w * 0.6);
+    let ww = p.layout_no_wrap(who.clone(), pt.bold(13.0), Color32::WHITE).size().x;
+    p.text(pos2(tx, card.top() + 17.0 * s), Align2::LEFT_CENTER, &who, pt.bold(13.0), pt.fade(TEXT, a));
+    if let Some(place) = place {
+        let place = fit(p, place, &pt.font(11.0), w - ww - 6.0 * s);
+        p.text(pos2(tx + ww + 6.0 * s, card.top() + 17.5 * s), Align2::LEFT_CENTER, place, pt.font(11.0), pt.fade(TEXT_MUTED, a));
+    }
+    p.text(pos2(tx, card.top() + 36.0 * s), Align2::LEFT_CENTER, fit(p, body, &pt.font(12.5), w), pt.font(12.5), pt.fade(TEXT_DIM, a));
+    // The time left, as a bar along the bottom.
+    let left = (1.0 - age / life).clamp(0.0, 1.0);
+    let bar = Rect::from_min_size(pos2(card.left() + 8.0 * s, card.bottom() - 4.0 * s), vec2((card.width() - 16.0 * s) * left, 2.0 * s));
+    if bar.width() > 1.0 {
+        p.rect_filled(bar, 1.0 * s, pt.fade(pt.look.accent, a));
+    }
     card
 }
 
@@ -1571,6 +1988,141 @@ mod tests {
         s.set("lockKey", keys_value(&keys));
         assert_eq!(lock_keys(&s), keys);
         assert_eq!(keys_name(&[VK_SHIFT, VK_OEM_3]), "Shift + `");
+    }
+
+    /// One frame of `draw` over a 1600 x 900 screen with these pointer events.
+    fn frame(ctx: &egui::Context, look: &Look, drag: Option<(Piece, egui::Vec2)>, events: Vec<egui::Event>) -> (Drawn, Vec<Action>) {
+        frame_with(ctx, look, drag, Vec::new(), events)
+    }
+
+    fn frame_with(ctx: &egui::Context, look: &Look, drag: Option<(Piece, egui::Vec2)>, videos: Vec<Video>, events: Vec<egui::Event>) -> (Drawn, Vec<Action>) {
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0))), events, ..Default::default() };
+        let mut out = Drawn::default();
+        let mut actions = Vec::new();
+        let quests = vec![QuestLine { name: "Quest".into(), progress: 0.5 }];
+        let _ = ctx.run(raw, |ctx| {
+            let view = View {
+                look,
+                appear: 1.0,
+                since: 10.0,
+                unlocked: true,
+                hint: 0.0,
+                game: Some(("Test Game".into(), 0)),
+                quests: &quests,
+                channel: Some("General".into()),
+                rows: dev_members().into_iter().map(|m| (m, 1.0)).collect(),
+                videos: videos.clone(),
+                controls: Some(Controls { muted: false, deafened: false, camera: false, live: false, can_live: false }),
+                popups: Vec::new(),
+                drag,
+            };
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| out = draw(ui, &view, &mut actions));
+        });
+        (out, actions)
+    }
+
+    /// A stream in the overlay shows every new picture the call has, frame
+    /// after frame, without the app's window doing anything.
+    #[test]
+    fn videos_pull_every_new_frame() {
+        let ctx = egui::Context::default();
+        crate::style::install_fonts(&ctx);
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let pulls = seq.clone();
+        let feed: Feed = Arc::new(move || {
+            let n = pulls.fetch_add(1, Relaxed);
+            Some(voice::VideoFrame { width: 2, height: 2, rgba: Arc::new(vec![n as u8; 16]), seq: n })
+        });
+        let tex = ctx.load_texture("start", egui::ColorImage::new([2, 2], Color32::BLACK), egui::TextureOptions::LINEAR);
+        let video = Video { key: "live-1".into(), tex, feed: Some(feed), label: "Nova".into(), live: true, speaking: false, streamer: Some(1), vis: 1.0 };
+        {
+            let mut sh = SHARED.lock().unwrap();
+            sh.input = Input { look: Look { opacity: 0.85, scale: 1.0, ..Default::default() }, videos: vec![video], ..Default::default() };
+        }
+        let raw = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0))), ..Default::default() };
+        let mut shown = Vec::new();
+        for i in 0..3 {
+            let out = ctx.run(raw(), overlay_ui);
+            let sh = SHARED.lock().unwrap();
+            shown.push(sh.pulled.get("live-1").map(|(s, t)| (*s, t.is_some())));
+            // It doesn't spin: the frame watcher wakes it for the next picture.
+            // (egui itself asks for a second pass of a brand-new context.)
+            let again = out.viewport_output.get(&ViewportId::ROOT).map(|v| v.repaint_delay);
+            assert!(i < 2 || again.is_none_or(|d| d > Duration::from_millis(100)), "{again:?}");
+            assert_eq!(FEEDS.lock().unwrap().len(), 1);
+        }
+        assert_eq!(shown, vec![Some((0, true)), Some((1, true)), Some((2, true))]);
+        SHARED.lock().unwrap().input = Input::default();
+    }
+
+    #[test]
+    fn each_piece_drags_on_its_own() {
+        let ctx = egui::Context::default();
+        crate::style::install_fonts(&ctx);
+        let mut look = Look { opacity: 0.85, scale: 1.0, lock_name: "Shift + `".into(), ..Default::default() };
+        // Nothing dragged yet: one column, in the top-left corner.
+        let (d, _) = frame(&ctx, &look, None, Vec::new());
+        assert_eq!(d.columns.len(), 1);
+        let voice = d.columns[0].1;
+        assert_eq!(voice.min, pos2(MARGIN, MARGIN));
+        // The game card is the second piece in it (under the hint).
+        let game_at = voice.min + vec2(20.0, 26.0 + 6.0 + 10.0);
+        let press = |p: Pos2, down: bool| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() };
+        let _ = frame(&ctx, &look, None, vec![egui::Event::PointerMoved(game_at)]);
+        let (_, mut actions) = frame(&ctx, &look, None, vec![press(game_at, true)]);
+        let to = game_at + vec2(600.0, 300.0);
+        actions.extend(frame(&ctx, &look, None, vec![egui::Event::PointerMoved(game_at + vec2(10.0, 5.0))]).1);
+        actions.extend(frame(&ctx, &look, None, vec![egui::Event::PointerMoved(to)]).1);
+        let Some(Action::DragStart(piece, at)) = actions.iter().find(|a| matches!(a, Action::DragStart(..))) else { panic!("no drag started") };
+        assert_eq!(*piece, Piece::Game);
+        // Only the game card leaves the corner.
+        assert!(at.height() < voice.height() / 2.0, "{at:?}");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        look.places[Piece::Game as usize] = Some(place_of(*at, screen));
+        let (d, _) = frame(&ctx, &look, Some((Piece::Game, vec2(600.0, 300.0))), vec![egui::Event::PointerMoved(to), press(to, false)]);
+        let game = d.columns.iter().find(|(p, _)| *p == Piece::Game).expect("game column").1;
+        let voice_now = d.columns.iter().find(|(p, _)| *p == Piece::Voice).expect("voice column").1;
+        // The game moved by the drag; the voice widget stayed in its corner.
+        assert!((game.left() - (at.left() + 600.0)).abs() < 1.0 && (game.top() - (at.top() + 300.0)).abs() < 1.0, "{game:?} from {at:?}");
+        assert_eq!(voice_now.min, pos2(MARGIN, MARGIN));
+        // Dropped there, it reads back to the same spot.
+        look.places[Piece::Game as usize] = Some(place_of(game, screen));
+        let (d, _) = frame(&ctx, &look, None, Vec::new());
+        let again = d.columns.iter().find(|(p, _)| *p == Piece::Game).unwrap().1;
+        assert!((again.min - game.min).length() < 1.0, "{again:?} vs {game:?}");
+    }
+
+    /// Unlocked, a stream's free corner drags to resize it (16:9 kept), and
+    /// it then shows at that width, wider than the rest of its column.
+    #[test]
+    fn a_stream_resizes_from_its_corner() {
+        let ctx = egui::Context::default();
+        crate::style::install_fonts(&ctx);
+        let mut look = Look { opacity: 0.85, scale: 1.0, lock_name: "Shift + `".into(), ..Default::default() };
+        let video = || vec![dev_video(&ctx)];
+        let _ = frame_with(&ctx, &look, None, video(), Vec::new());
+        let (d, _) = frame_with(&ctx, &look, None, video(), Vec::new());
+        // The tile: the widest 16:9 thing drawn.
+        let tile = d.hot.iter().copied().filter(|r| (r.width() / r.height() - 16.0 / 9.0).abs() < 0.05).max_by(|a, b| a.width().total_cmp(&b.width())).expect("a stream tile");
+        assert!((tile.width() - VIDEO_W).abs() < 2.0, "{tile:?}");
+        // Pinned top-left, so the grip is its bottom-right corner.
+        let grip = tile.right_bottom() - vec2(8.0, 8.0);
+        let press = |p: Pos2, down: bool| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: down, modifiers: Default::default() };
+        let _ = frame_with(&ctx, &look, None, video(), vec![egui::Event::PointerMoved(grip)]);
+        let mut actions = frame_with(&ctx, &look, None, video(), vec![press(grip, true)]).1;
+        actions.extend(frame_with(&ctx, &look, None, video(), vec![egui::Event::PointerMoved(grip + vec2(10.0, 0.0))]).1);
+        actions.extend(frame_with(&ctx, &look, None, video(), vec![egui::Event::PointerMoved(grip + vec2(200.0, 0.0))]).1);
+        actions.extend(frame_with(&ctx, &look, None, video(), vec![press(grip + vec2(200.0, 0.0), false)]).1);
+        let widths: Vec<f32> = actions.iter().filter_map(|a| if let Action::ResizeVideos(w) = a { Some(*w) } else { None }).collect();
+        let last = *widths.last().expect("the stream resized");
+        assert!(last > VIDEO_W + 150.0, "{widths:?}");
+        assert!(actions.iter().any(|a| matches!(a, Action::ResizeEnd)), "let go");
+        // At that width it draws wider, and its column with it.
+        look.video_w = last;
+        let (d, _) = frame_with(&ctx, &look, None, video(), Vec::new());
+        let tile = d.hot.iter().copied().filter(|r| (r.width() / r.height() - 16.0 / 9.0).abs() < 0.05).max_by(|a, b| a.width().total_cmp(&b.width())).unwrap();
+        assert!((tile.width() - last).abs() < 2.0, "{tile:?} at {last}");
+        assert!((d.columns[0].1.width() - last).abs() < 2.0);
     }
 
     #[test]

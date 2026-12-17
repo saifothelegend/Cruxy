@@ -7,6 +7,10 @@
 // point removed); `Config` moved here from `video_encode.rs`; the keyframe interval comes
 // from the caller; a half-second rate-control buffer bounds keyframe size; a picture over
 // the transport limit is reported as `OVERSIZED` (dropped) instead of a failed encoder.
+// A dropped encoder is flushed, then parked on a thread of its own for a few seconds
+// before it is shut down and released, so no callback the GPU's encoder still has
+// queued runs against a released object. A picture the encoder is slow with (a busy
+// GPU, while gaming) is `BUSY`, dropped, not a failed encoder.
 //! Bounded Media Foundation hardware H.264 encoder for Windows screen sharing.
 // Media Foundation is a COM API: every call below goes through the `windows` crate's
 // unsafe bindings. Each block states the invariant it relies on.
@@ -30,6 +34,9 @@ const UNAVAILABLE: &str = "Windows hardware video encoding is unavailable";
 const FAILED: &str = "Windows hardware video encoding failed";
 /// One encoded picture exceeded `Config::max_bytes`; the encoder itself is fine.
 pub(crate) const OVERSIZED: &str = "Encoded screen frame exceeds the sharing limit";
+/// The encoder didn't answer in time (a busy GPU): this picture is skipped, the encoder
+/// kept. Only a run of these (see `screen.rs`) counts as a broken encoder.
+pub(crate) const BUSY: &str = "The hardware video encoder is busy";
 
 struct Runtime(PhantomData<Rc<()>>);
 
@@ -44,6 +51,14 @@ impl Runtime {
                 CoUninitialize();
                 return Err(UNAVAILABLE);
             }
+            // Media Foundation stays started for the rest of the process once an
+            // encoder has run: GPU encoders (NVIDIA's) leave callbacks on its work queues
+            // that can still run after the encoder is gone, and they crashed the process
+            // when the last MFShutdown had already taken the queues down.
+            static KEEP_STARTED: std::sync::Once = std::sync::Once::new();
+            KEEP_STARTED.call_once(|| {
+                let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+            });
         }
         Ok(Self(PhantomData))
     }
@@ -87,19 +102,116 @@ pub(crate) struct Encoder {
     max_buffer_bytes: usize,
 }
 
+/// The activation the transform came from (shut down by the parking thread, not on drop).
 struct Activated(IMFActivate);
 
-impl Drop for Activated {
-    fn drop(&mut self) {
-        // SAFETY: The activation and its object stay on the Media Foundation worker.
-        unsafe {
-            let _ = self.0.ShutdownObject();
+/// A dropped encoder's COM objects, waiting out the callbacks it may still have queued.
+struct Parked {
+    at: Instant,
+    transform: IMFTransform,
+    events: IMFMediaEventGenerator,
+    codec: ICodecAPI,
+    activate: IMFActivate,
+}
+
+// SAFETY: Every object was created in the multithreaded apartment (COINIT_MULTITHREADED)
+// and Media Foundation's transforms are free-threaded there; the parking thread is in the
+// same apartment and is the only one that touches them from now on.
+unsafe impl Send for Parked {}
+
+/// How long a dropped (and flushed) encoder is kept before it is shut down and released.
+const PARK_FOR: Duration = Duration::from_secs(2);
+
+/// Encoders parked and not yet released (each holds one of the GPU's few encoder sessions).
+static PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn park(encoder: Parked) {
+    use std::sync::{mpsc, Mutex, OnceLock};
+    static TX: OnceLock<Mutex<mpsc::Sender<Parked>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Parked>();
+        let _ = std::thread::Builder::new()
+            .name("cruxy-encoder-park".into())
+            .spawn(move || parking(rx));
+        Mutex::new(tx)
+    });
+    PARKED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    if let Ok(tx) = tx.lock() {
+        // (Should the thread be gone, the encoder is leaked: never released early.)
+        if let Err(mpsc::SendError(encoder)) = tx.send(encoder) {
+            std::mem::forget(encoder);
         }
+    }
+}
+
+fn parking(rx: std::sync::mpsc::Receiver<Parked>) {
+    // SAFETY: This thread joins the multithreaded apartment and keeps Media Foundation
+    // started for as long as it runs (the process's life).
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    }
+    let mut waiting: Vec<Parked> = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(p) => waiting.push(p),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) if waiting.is_empty() => return,
+            Err(_) => {}
+        }
+        let (due, keep): (Vec<Parked>, Vec<Parked>) = waiting.drain(..).partition(|p| p.at.elapsed() >= PARK_FOR);
+        waiting = keep;
+        for p in due {
+            // SAFETY: The parked objects are released here, on this MTA thread, only.
+            unsafe { release(p) };
+            PARKED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+/// Shut a parked encoder down and release it: by now nothing of it is queued.
+unsafe fn release(p: Parked) {
+    unsafe {
+        // Whatever it announced while parked is answered by nobody.
+        for _ in 0..256 {
+            if p.events.GetEvent(MF_EVENT_FLAG_NO_WAIT).is_err() {
+                break;
+            }
+        }
+        if let Ok(shutdown) = p.transform.cast::<IMFShutdown>() {
+            let _ = shutdown.Shutdown();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while shutdown.GetShutdownStatus() != Ok(MFSHUTDOWN_COMPLETED) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Its own shutdown may post a last work item: give it time before letting go.
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = p.activate.ShutdownObject();
+        drop(p.codec);
+        drop(p.events);
+        drop(p.transform);
+        drop(p.activate);
     }
 }
 
 impl Encoder {
     pub(crate) fn new(config: Config) -> Result<Self, &'static str> {
+        match Self::open(config) {
+            // The GPU's encoder sessions may all be held by parked encoders: once
+            // they're released, try again (rather than fall back to software).
+            Err(e) if PARKED.load(std::sync::atomic::Ordering::Acquire) > 0 => {
+                let deadline = Instant::now() + PARK_FOR + Duration::from_secs(3);
+                while PARKED.load(std::sync::atomic::Ordering::Acquire) > 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Self::open(config).map_err(|_| e)
+            }
+            other => other,
+        }
+    }
+
+    fn open(config: Config) -> Result<Self, &'static str> {
         let runtime = Runtime::open()?;
         // SAFETY: Media Foundation owns returned COM objects; the activation array is cleared
         // before its CoTaskMem allocation is released.
@@ -214,6 +326,11 @@ impl Encoder {
         force_keyframe: bool,
         fill: impl FnOnce(&mut [u8]) -> Result<(), &'static str>,
     ) -> Result<(Vec<u8>, bool), &'static str> {
+        // A picture that was late last time is ready now: hand that over first.
+        if self.owes_output() {
+            self.have_output -= 1;
+            return self.take_output();
+        }
         self.wait_for_input()?;
         if force_keyframe {
             // SAFETY: Codec control is called on the owning worker before this input sample.
@@ -274,6 +391,11 @@ impl Encoder {
         Ok(())
     }
 
+    /// Whether the encoder still owes a picture (a slow one, now late).
+    fn owes_output(&self) -> bool {
+        self.have_output != 0
+    }
+
     fn wait_until(&mut self, ready: impl Fn(&Self) -> bool) -> Result<(), &'static str> {
         let deadline = Instant::now() + Duration::from_millis(250);
         while !ready(self) {
@@ -293,7 +415,7 @@ impl Encoder {
                 },
                 Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => {
                     if Instant::now() >= deadline {
-                        return Err(FAILED);
+                        return Err(BUSY);
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
@@ -359,6 +481,19 @@ impl Drop for Encoder {
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         }
+        // An asynchronous MFT keeps work items on Media Foundation's work queues
+        // (NVIDIA's posts its encode callbacks there), and one could still run after the
+        // encoder was shut down and released: Cruxy crashed in ntdll on an RTWorkQ thread
+        // inside nvEncMFTH264x.dll, mid-stream, when a slow picture (a busy GPU) made the
+        // encoder look broken and it was dropped with that picture in flight. Shut down
+        // and released only once whatever it had queued has long run.
+        park(Parked {
+            at: Instant::now(),
+            transform: self.transform.clone(),
+            events: self.events.clone(),
+            codec: self.codec.clone(),
+            activate: self._activate.0.clone(),
+        });
     }
 }
 
@@ -457,6 +592,34 @@ fn sample_bytes(sample: &IMFSample, max_bytes: usize) -> Result<Vec<u8>, &'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The hardware encoder replaced again and again mid-stream, as a Go Live
+    /// does when viewers come and go or the connection's speed changes. Before
+    /// the encoder was shut down properly this crashed the process inside the
+    /// GPU's encoder (needs a hardware H.264 encoder: `cargo test -- --ignored`).
+    #[test]
+    #[ignore]
+    fn replacing_the_hardware_encoder_mid_stream_is_safe() {
+        let config = Config { width: 1280, height: 720, fps: 30, bit_rate: 4_000_000, max_bytes: 1 << 20, keyframe_interval: 60 };
+        let Ok(first) = Encoder::new(config) else {
+            eprintln!("no hardware encoder here");
+            return;
+        };
+        drop(first);
+        let len = 1280 * 720 * 3 / 2;
+        for round in 0..60u32 {
+            let mut encoder = Encoder::new(config).expect("hardware encoder");
+            for frame in 0..(3 + round % 7) {
+                let _ = encoder.encode_with(len, frame == 0, |out| {
+                    for (i, b) in out.iter_mut().enumerate() {
+                        *b = (i as u32).wrapping_mul(31).wrapping_add(round * 7 + frame) as u8;
+                    }
+                    Ok(())
+                });
+            }
+            // Dropped with work in flight, straight away.
+        }
+    }
     #[test]
     fn larger_native_buffer_does_not_relax_encoded_sample_limit() {
         let _runtime = Runtime::open().unwrap();

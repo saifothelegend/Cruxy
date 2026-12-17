@@ -1143,7 +1143,7 @@ impl Cruxy {
             .unwrap_or(Color32::from_rgb(0x1e, 0x1f, 0x22));
         ui.painter().rect_filled(banner, top, banner_color);
         // (Not clickable: Discord's banners open nothing, on any card.)
-        if let Some(url) = profile.and_then(|p| p.banner_url()) {
+        if let Some(url) = super::usrbg::banner(&self.plugins, user.id.0, profile.and_then(|p| p.banner_url()), false) {
             super::paint_cover(ui, banner, &super::anim(&url), top);
         }
         // Round buttons in the banner's corner: Friend / Add Friend (other
@@ -1370,10 +1370,6 @@ impl Cruxy {
                     .map(|all| all.into_iter().filter(|b| b.owned && !b.hidden).collect::<Vec<_>>())
                     .filter(|rich| super::badges::icons_loaded(ui.ctx(), rich.iter().take(SHOWN), vec2(20.0, 20.0)))
             };
-            // Cruxy's own badge (from its registry) comes after the six
-            // Discord badges that are shown (before "+N"), and takes none of
-            // their places.
-            let cruxy = if user.bot || user.system { None } else { self.cruxy_member(user.id) };
             let tag = user.server_tag();
             // Your own full profile: a ▾ to choose which server's tag you wear.
             let pick_tag = is_me && !expandable;
@@ -1390,7 +1386,7 @@ impl Cruxy {
                 Frame::none().fill(overlay(0.12)).stroke(Stroke::new(1.0_f32, chip_edge)).rounding(8.0).inner_margin(Margin { left: 4.0, right: 4.0, top: 2.0, bottom: 2.0 })
             };
             let badges_w = {
-                let n = (badge_count.min(SHOWN) + usize::from(cruxy.is_some())) as f32;
+                let n = badge_count.min(SHOWN) as f32;
                 let more = if badge_count > SHOWN { 22.0 } else { 0.0 };
                 (n * 22.0 - 2.0).max(0.0) + more + if user.bot { 0.0 } else { 10.0 }
             };
@@ -1434,7 +1430,7 @@ impl Cruxy {
                         text(ui, pr.to_string(), 2.0).on_hover_text(crate::i18n::tr("Pronouns"));
                     }
                     // (Your account card keeps its chips on their own row.)
-                    if kind == CardKind::Account && (tag.is_some() || !badges.is_empty() || cruxy.is_some() || user.bot || user.system) {
+                    if kind == CardKind::Account && (tag.is_some() || !badges.is_empty() || user.bot || user.system) {
                         ui.end_row();
                     }
                     if let Some((tag, badge)) = tag {
@@ -1457,19 +1453,11 @@ impl Cruxy {
                     if kind == CardKind::Account {
                         super::bot_badge(ui, t, &user);
                     }
-                    if !badges.is_empty() || cruxy.is_some() {
+                    if !badges.is_empty() {
                         // (A frame doesn't wrap by itself: start the next row when it won't fit.)
                         if ui.cursor().left() > ui.max_rect().left() + 1.0 && ui.available_size_before_wrap().x < badges_w {
                             ui.end_row();
                         }
-                        let cruxy_badge = |ui: &mut Ui| {
-                            if let Some(m) = &cruxy {
-                                let r = ui.add(egui::Image::new(super::badges::cruxy_icon()).fit_to_exact_size(vec2(20.0, 20.0)).sense(Sense::hover()));
-                                if r.hovered() {
-                                    super::badges::cruxy_tooltip_above(ui, r.rect, t, m);
-                                }
-                            }
-                        };
                         // (Discord's chip starts 1 px left of what's in the row.)
                         if !user.bot {
                             ui.add_space(-1.0);
@@ -1493,7 +1481,6 @@ impl Cruxy {
                                             out.badges = Some((badges.clone(), 0));
                                         }
                                     }
-                                    cruxy_badge(ui);
                                     if rich.len() > SHOWN {
                                         let r = more_badges(ui, t, rich.len() - SHOWN);
                                         let r = r.on_hover_ui(|ui| {
@@ -1520,7 +1507,6 @@ impl Cruxy {
                                         }
                                     }
                                 }
-                                cruxy_badge(ui);
                                 if badges.len() > SHOWN {
                                     // Discord: "+N" lists the rest, each with its icon; yours opens the badge window.
                                     let r = more_badges(ui, t, badges.len() - SHOWN);
@@ -2379,7 +2365,7 @@ impl Cruxy {
         let is_me = Some(user.id) == self.store.me_id();
         let blocked = self.store.relationships.get(&user.id).is_some_and(|r| r.kind == 2);
         let profile = self.profile_for(user.id, guild);
-        let banner = profile.and_then(|p| p.banner_url()).map(|u| u.replace("size=600", "size=1024"));
+        let banner = super::usrbg::banner(&self.plugins, user.id.0, profile.and_then(|p| p.banner_url()), false).map(|u| u.replace("size=600", "size=1024"));
         // Servers you may invite people to and they aren't in already.
         let shared: Vec<Id> = profile.map(|p| p.mutual_guilds.iter().map(|g| g.id).collect()).unwrap_or_default();
         let servers: Vec<(Id, String)> = if is_me || user.bot {
@@ -3105,7 +3091,7 @@ impl Cruxy {
                     let mut shapes = Vec::new();
                     fade_rrect(&mut shapes, modal, corner, 300.0, theme::modal_shade(base, dark, 0.8), theme::modal_shade(base, dark, 0.2));
                     ui.painter().extend(shapes);
-                    if let Some(banner) = profile.as_ref().and_then(|p| p.banner_url()) {
+                    if let Some(banner) = super::usrbg::banner(&self.plugins, user.id.0, profile.as_ref().and_then(|p| p.banner_url()), false) {
                         paint_backdrop(ui, modal, corner, &banner, if dark { 0.3 } else { 0.4 });
                     }
                 }

@@ -480,7 +480,7 @@ pub struct Cruxy {
     /// Your Discord settings (settings-proto), for Settings to read and change.
     pub account_proto: discord::settings_proto::RawSettings,
     /// The main window (0 until it exists), and what its taskbar badge shows.
-    hwnd: isize,
+    pub(crate) hwnd: isize,
     badge: crate::tray::Badge,
     badge_at: Option<Instant>,
     /// The window had a taskbar button when the badge was last looked at.
@@ -534,16 +534,6 @@ pub struct Cruxy {
     /// Search results panel: (query, None while loading, or the result).
     pub search: Option<(String, Option<Result<(u64, Vec<Message>), String>>)>,
     pub profiles: HashMap<(Id, Option<Id>), Result<discord::model::UserProfile, String>>,
-    /// What the Cruxy registry said about people (the Cruxy badge):
-    /// (joined, last seen) for Cruxy users, its clock then, and when.
-    pub registry: HashMap<Id, (Option<(u64, u64)>, u64, Instant)>,
-    /// Users whose badge was wanted while drawing, and when each was last asked about.
-    pub registry_wanted: std::cell::RefCell<Vec<Id>>,
-    pub registry_asked: HashMap<Id, Instant>,
-    /// The account the registry loop runs for.
-    pub registry_for: Option<Id>,
-    /// What the registry loop was last started with: (sharing, Invisible).
-    pub registry_sent: (bool, bool),
     /// Listen Along: (whose Spotify, the track Cruxy last started).
     pub listen_along: Option<(Id, String)>,
     /// Go Live: your stream, the ones you watch, the screen picker.
@@ -624,6 +614,10 @@ impl Cruxy {
         let (self_mute, self_deaf) = (prefs.self_mute, prefs.self_deaf);
         let Launch { accounts, session } = launch;
         let nav = crate::features::load_nav(crate::features::nav_file(session.as_ref().map(|(id, _)| *id)).as_deref());
+        // A custom app icon, before the tray icon is added.
+        if let (false, Some(dir)) = (prefs.app_icon.is_empty(), config_dir.as_deref()) {
+            crate::app_icon::restore(&cc.egui_ctx, dir, !demo);
+        }
         let tray = crate::tray::start(cc.egui_ctx.clone());
         let tray_usable = tray.is_some();
         let window_file = crate::window_place::file(demo);
@@ -812,11 +806,6 @@ impl Cruxy {
             rpc_due: None,
             spotify_at: None,
             spotify_fresh: false,
-            registry: HashMap::new(),
-            registry_wanted: Default::default(),
-            registry_asked: HashMap::new(),
-            registry_for: None,
-            registry_sent: (false, false),
             request_previews: HashMap::new(),
             add_friend_input: String::new(),
             badges_view: None,
@@ -1430,10 +1419,6 @@ impl Cruxy {
 
     fn reset_session(&mut self) {
         self.store = Store::default();
-        self.registry.clear();
-        self.registry_asked.clear();
-        self.registry_wanted.borrow_mut().clear();
-        self.registry_for = None;
         // Linked accounts and playlists belong to the account that just left.
         self.api_results.remove("us:connections");
         self.api_results.remove("spotify:playlists");
@@ -1803,12 +1788,6 @@ impl Cruxy {
                 log::warn!("quests: claiming {quest} in-app failed ({error}); opening the quest page");
                 self.ask_before_leaving(format!("https://discord.com/quests/{quest}"));
             }
-            Event::Registry(answer) => {
-                let at = Instant::now();
-                for (user, row) in answer.users {
-                    self.registry.insert(user, (row, answer.now, at));
-                }
-            }
             Event::CachedReady(v) => {
                 // Only while nothing live has arrived yet: the real READY
                 // replaces all of this (and marks loaded messages stale).
@@ -1875,7 +1854,6 @@ impl Cruxy {
                     self.backend.send(crate::backend::Command::RpcUser(user));
                 }
                 self.api_get_once("us:settings", "/users/@me/settings");
-                self.start_registry(false);
                 self.rpc_sent = None;
                 // (A new session starts with a bare presence: Spotify is told again.)
                 self.spotify_fresh = true;
@@ -2838,70 +2816,6 @@ impl Cruxy {
         }
         let c = self.store.channels.get(&self.current_channel?)?;
         (c.kind == discord::model::channel_kind::DM).then(|| c.recipients.first().cloned()).flatten()
-    }
-
-    // ---- Cruxy registry (the Cruxy badge) ---------------------------------
-
-    /// Start the registry loop for the logged-in account (once per account;
-    /// `restart` after the "Show that I use Cruxy" setting changed).
-    pub fn start_registry(&mut self, restart: bool) {
-        let Some(me) = self.store.me_id() else { return };
-        if !restart && self.registry_for == Some(me) {
-            return;
-        }
-        self.registry_for = Some(me);
-        let (share, invisible) = (self.prefs.share_cruxy, self.store.my_status == "invisible");
-        // Off, the registry is contacted only once: when you switch it off
-        // (to take your badge down), never at start-up.
-        let switched_off = restart && self.registry_sent.0 && !share;
-        self.registry_sent = (share, invisible);
-        if share || switched_off {
-            self.backend.send(Command::Registry { me, share, invisible });
-        }
-    }
-
-    /// Going Invisible (or coming back) restarts the registry loop: while
-    /// Invisible it says nothing, so the badge doesn't show you online.
-    pub fn registry_tick(&mut self) {
-        if self.registry_for.is_some() && self.registry_sent != (self.prefs.share_cruxy, self.store.my_status == "invisible") {
-            self.start_registry(true);
-        }
-    }
-
-    /// Whether `user` is a Cruxy user: since when, and whether they're on
-    /// it right now (they said hello within the last few minutes). The first
-    /// time (and when the answer has gone stale) the registry is asked, and
-    /// the badge shows once it answers.
-    pub fn cruxy_member(&self, user: Id) -> Option<crate::registry::Membership> {
-        let known = self.registry.get(&user);
-        if !known.is_some_and(|(_, _, at)| at.elapsed() < crate::registry::ANSWER_FRESH_FOR) {
-            self.registry_wanted.borrow_mut().push(user);
-        }
-        let (row, then, at) = known?;
-        let (joined, seen) = (*row)?;
-        // The service's clock, carried forward by how long ago it answered.
-        let now = then.saturating_add(at.elapsed().as_secs());
-        Some(crate::registry::Membership { joined, online: now.saturating_sub(seen) <= crate::registry::ONLINE_FOR_SECS })
-    }
-
-    /// Ask the registry about the users whose badge was wanted this frame
-    /// (each at most once a minute, answered or not).
-    pub fn fetch_wanted_registry(&mut self) {
-        let mut wanted: Vec<Id> = std::mem::take(&mut *self.registry_wanted.borrow_mut());
-        // With "Show that I use Cruxy" off, Cruxy doesn't contact the
-        // registry at all: no lookups either (they'd tell it whose profiles you open).
-        if wanted.is_empty() || self.registry_for.is_none() || !self.prefs.share_cruxy || !(self.demo || crate::registry::url().is_some()) {
-            return;
-        }
-        wanted.sort_unstable();
-        wanted.dedup();
-        wanted.retain(|u| !self.registry_asked.get(u).is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60)));
-        if wanted.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        self.registry_asked.extend(wanted.iter().map(|u| (*u, now)));
-        self.backend.send(Command::RegistryLookup(wanted));
     }
 
     // ---- generic REST calls (settings screens) ---------------------------------
@@ -4469,7 +4383,6 @@ impl eframe::App for Cruxy {
         self.rpc_tick();
         self.spotify_panel_tick(ctx);
         self.spam_warnings_tick();
-        self.registry_tick();
         self.calls_tick();
         self.streams_tick();
         // An AutoMod alert's "Remove Restrictions" finished.

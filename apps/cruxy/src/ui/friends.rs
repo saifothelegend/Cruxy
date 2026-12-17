@@ -109,6 +109,33 @@ fn pill(ui: &mut Ui, t: &Theme, label: &str, kind: Pill, badge: usize) -> Respon
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// The header's "Wallpaper" button: a picture glyph and its label, lit on hover.
+fn wallpaper_button(ui: &mut Ui, t: &Theme) -> Response {
+    let label = crate::i18n::tr("Wallpaper");
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(15.0), Color32::PLACEHOLDER);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 44.0, 32.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    super::tour::mark(ui.ctx(), "wallpaper", rect);
+    let p = ui.painter();
+    p.rect(rect, 8.0, t.accent.gamma_multiply(0.14 + 0.16 * hover), Stroke::new(1.0_f32, t.accent.gamma_multiply(0.45 + 0.4 * hover)));
+    super::wallpaper::glyph(p, Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(16.0, 16.0)), t.header_primary);
+    p.galley(pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, t.header_primary);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Pick a wallpaper for Cruxy"))
+}
+
+/// "App icon", beside "Wallpaper": the app icon picker.
+fn icon_button(ui: &mut Ui, t: &Theme) -> Response {
+    let label = crate::i18n::tr("App icon");
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(15.0), Color32::PLACEHOLDER);
+    let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 44.0, 32.0), Sense::click());
+    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    let p = ui.painter();
+    p.rect(rect, 8.0, t.accent.gamma_multiply(0.14 + 0.16 * hover), Stroke::new(1.0_f32, t.accent.gamma_multiply(0.45 + 0.4 * hover)));
+    super::icon_picker::glyph(p, Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(16.0, 16.0)), t.header_primary);
+    p.galley(pos2(rect.left() + 32.0, rect.center().y - galley.size().y / 2.0), galley, t.header_primary);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Change Cruxy's icon"))
+}
+
 /// A round 36px action button (message, more, accept, …). `tint` colours
 /// the glyph on hover (green accept, red ignore).
 fn round_button(ui: &mut Ui, t: &Theme, center: egui::Pos2, id: egui::Id, glyph: Option<&str>, tip: &str, tint: Option<Color32>) -> Response {
@@ -265,6 +292,16 @@ impl Cruxy {
                     if pill(ui, &t, crate::i18n::tr("Add Friend"), kind, 0).clicked() {
                         action = Some(FriendAction::Tab(FriendsTab::AddFriend));
                     }
+                    // Cruxy: the wallpaper picker, at the header's right.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if wallpaper_button(ui, &t).clicked() {
+                            super::wallpaper::open();
+                        }
+                        ui.add_space(6.0);
+                        if icon_button(ui, &t).clicked() {
+                            super::icon_picker::open();
+                        }
+                    });
                 });
             });
 

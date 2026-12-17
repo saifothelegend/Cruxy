@@ -307,7 +307,7 @@ impl Cruxy {
                     .map(rgb)
                     .unwrap_or_else(|| rgb(TILE_COLORS[(id.0 >> 22) as usize % TILE_COLORS.len()]));
                 // Animated banners stay still here: a call can run for hours.
-                let banner = profile.and_then(|p| p.banner_url()).map(|u| u.replace(".gif", ".png"));
+                let banner = super::usrbg::banner(&self.plugins, id.0, profile.and_then(|p| p.banner_url()), true).map(|u| u.replace(".gif", ".png"));
                 let flags = self.store.voice_flags_in(channel, id);
                 let (muted, deafened) = if Some(id) == me { (self.self_mute || self.self_deaf, self.self_deaf) } else { (flags.muted, flags.deafened) };
                 let me_tile = Some(id) == me;

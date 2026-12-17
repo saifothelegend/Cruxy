@@ -182,8 +182,7 @@ fn color_swatch(ui: &mut Ui, t: &Theme, g: Option<&crate::style::Gradient>, plai
 /// A page's big title on Cruxy's own pages (Discord's section title style).
 pub(super) fn heading(ui: &mut Ui, t: &Theme, text: &str) {
     let text = crate::i18n::tr(text);
-    ui.label(RichText::new(text).font(crate::style::medium(24.0)).color(t.header_primary));
-    ui.add_space(16.0);
+    marked_title(ui, t, text);
 }
 
 /// The answer to a "verify it's you" step as Discord checks it. Authenticator
@@ -246,8 +245,18 @@ pub(super) fn section(ui: &mut Ui, t: &Theme, i: usize, title: &str) {
         }
         tops[i] = top;
     });
-    ui.label(RichText::new(title).font(crate::style::medium(24.0)).color(t.header_primary));
-    ui.add_space(16.0);
+    marked_title(ui, t, title);
+}
+
+/// A section's title: 24 px, with a short accent bar before it.
+fn marked_title(ui: &mut Ui, t: &Theme, title: &str) {
+    ui.horizontal(|ui| {
+        let (bar, _) = ui.allocate_exact_size(vec2(4.0, 26.0), Sense::hover());
+        ui.painter().rect_filled(bar, 2.0, t.accent);
+        ui.add_space(6.0);
+        ui.label(RichText::new(title).font(crate::style::medium(24.0)).color(t.header_primary));
+    });
+    ui.add_space(18.0);
 }
 
 /// Discord's switch: blurple when on.
@@ -259,10 +268,11 @@ pub(super) fn switch(ui: &mut Ui, t: &Theme, on: &mut bool) -> egui::Response {
     }
     let how = ui.ctx().animate_bool(resp.id, *on);
     let off = overlay(0.24);
+    let lit = t.accent.to_opaque();
     let bg = Color32::from_rgb(
-        egui::lerp(off.r() as f32..=BRAND.r() as f32, how) as u8,
-        egui::lerp(off.g() as f32..=BRAND.g() as f32, how) as u8,
-        egui::lerp(off.b() as f32..=BRAND.b() as f32, how) as u8,
+        egui::lerp(off.r() as f32..=lit.r() as f32, how) as u8,
+        egui::lerp(off.g() as f32..=lit.g() as f32, how) as u8,
+        egui::lerp(off.b() as f32..=lit.b() as f32, how) as u8,
     );
     ui.painter().rect_filled(rect, 12.0, if how > 0.0 { bg } else { off });
     if !*on {
@@ -270,7 +280,7 @@ pub(super) fn switch(ui: &mut Ui, t: &Theme, on: &mut bool) -> egui::Response {
     }
     let x = egui::lerp((rect.left() + 12.0)..=(rect.right() - 12.0), how);
     ui.painter().circle_filled(pos2(x, rect.center().y), 8.0, Color32::WHITE);
-    super::switch_mark(ui, pos2(x, rect.center().y), *on, if *on { BRAND } else { Color32::from_gray(110) });
+    super::switch_mark(ui, pos2(x, rect.center().y), *on, if *on { lit } else { Color32::from_gray(110) });
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -294,13 +304,18 @@ pub(super) fn toggle_row(ui: &mut Ui, t: &Theme, title: &str, desc: &str, on: bo
     let title = crate::i18n::tr(title);
     let mut v = on;
     let mut changed = false;
-    ui.horizontal_top(|ui| {
-        let w = ui.available_width() - 56.0;
-        row_text(ui, t, title, desc, w, false);
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            changed = switch(ui, t, &mut v).changed();
-        });
-    });
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let row = ui
+        .horizontal_top(|ui| {
+            let w = ui.available_width() - 56.0;
+            row_text(ui, t, title, desc, w, false);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                changed = switch(ui, t, &mut v).changed();
+            });
+        })
+        .response
+        .rect;
+    row_glow(ui, t, bg, row);
     ui.add_space(16.0);
     changed.then_some(v)
 }
@@ -358,7 +373,8 @@ fn button_row(ui: &mut Ui, t: &Theme, title: &str, desc: &str, label: &str, kind
     let (title, label) = (crate::i18n::tr(title), crate::i18n::tr(label));
     let size = button_size(ui, label);
     let mut clicked = false;
-    ui.horizontal_top(|ui| {
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let row = ui.horizontal_top(|ui| {
         let right = ui.max_rect().right();
         // The text keeps clear of the button, with a 16 px gap.
         let w = (ui.available_width() - size.x - 16.0).max(120.0);
@@ -369,8 +385,20 @@ fn button_row(ui: &mut Ui, t: &Theme, title: &str, desc: &str, label: &str, kind
         paint_button(ui, t, &resp, label, kind);
         clicked = resp.clicked();
     });
+    row_glow(ui, t, bg, row.response.rect);
     ui.add_space(16.0);
     clicked
+}
+
+/// A soft highlight behind a settings row while the pointer is over it
+/// (`slot` is a shape reserved before the row was drawn, so it sits under it).
+fn row_glow(ui: &Ui, t: &Theme, slot: egui::layers::ShapeIdx, row: Rect) {
+    let area = row.expand2(vec2(12.0, 8.0));
+    let over = ui.rect_contains_pointer(area);
+    let how = ui.ctx().animate_bool_with_time(ui.id().with(("row_glow", row.top() as i32)), over, 0.15);
+    if how > 0.0 {
+        ui.painter().set(slot, egui::Shape::rect_filled(area, 10.0, t.accent.gamma_multiply(0.07 * how)));
+    }
 }
 
 /// A radio choice (Discord's: a ring, filled blurple when picked, the label
@@ -782,7 +810,11 @@ impl Cruxy {
         let opened_id = egui::Id::new("settings_was_open");
         let was_open = ctx.data(|d| d.get_temp::<bool>(opened_id).unwrap_or(false));
         if was_open != self.settings_open {
-            ctx.data_mut(|d| d.insert_temp(opened_id, self.settings_open));
+            let now = ctx.input(|i| i.time);
+            ctx.data_mut(|d| {
+                d.insert_temp(opened_id, self.settings_open);
+                d.insert_temp(egui::Id::new("settings_opened_at"), now);
+            });
             if self.settings_open && !self.demo {
                 self.api("us:proto-get", reqwest::Method::GET, "/users/@me/settings-proto/1", None);
             }
@@ -798,14 +830,21 @@ impl Cruxy {
         // (A Connections or Keyboard Shortcuts dialog takes Escape and outside clicks itself.)
         let dialog = super::connections::dialog_open(ctx) || self.shortcuts_open;
         let mut close = !dialog && ctx.input(|i| i.key_pressed(Key::Escape));
+        // Opening: the window fades in and rises a little (a fifth of a second).
+        let opened_at = ctx.data(|d| d.get_temp::<f64>(egui::Id::new("settings_opened_at"))).unwrap_or(0.0);
+        let appear = (((ctx.input(|i| i.time) - opened_at) / 0.2) as f32).clamp(0.0, 1.0);
+        let appear = 1.0 - (1.0 - appear).powi(3);
+        if appear < 1.0 {
+            ctx.request_repaint();
+        }
         // Dimmed app behind.
         egui::Area::new(egui::Id::new("settings_bg")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(170));
+            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha((180.0 * appear) as u8));
         });
         // Discord: the window sits 40 px inside the app's, 1220 px wide at most.
         let inset = if screen.width() < 900.0 { 16.0 } else { 40.0 };
-        let modal = screen.shrink2(vec2(((screen.width() - 1220.0) / 2.0).max(inset), inset));
+        let modal = screen.shrink2(vec2(((screen.width() - 1220.0) / 2.0).max(inset), inset)).translate(vec2(0.0, 18.0 * (1.0 - appear)));
         let search_id = egui::Id::new("settings_search");
         let active_id = egui::Id::new("settings_section_active");
         // Clicking off the window (on the dimmed app) closes it.
@@ -832,10 +871,15 @@ impl Cruxy {
             // Cover the window so the wheel and hover reach this layer (the
             // columns are child UIs, which don't grow it).
             ui.expand_to_include_rect(modal);
-            ui.painter().rect_filled(modal, 12.0, t.bg_primary);
+            ui.multiply_opacity(appear);
+            // Solid, whatever the theme (a see-through window under a
+            // see-through window was unreadable), on a soft shadow.
+            ui.painter().add(egui::Shadow { offset: vec2(0.0, 16.0), blur: 48.0, spread: 0.0, color: Color32::from_black_alpha(140) }.as_shape(modal, 14.0));
+            ui.painter().rect_filled(modal, 14.0, t.bg_primary.to_opaque());
             let side = Rect::from_min_size(modal.min, vec2(254.0, modal.height()));
-            ui.painter().rect_filled(side, egui::Rounding { nw: 12.0, sw: 12.0, ne: 0.0, se: 0.0 }, t.bg_secondary);
-            ui.painter().rect_stroke(modal, 12.0, Stroke::new(1.0_f32, t.border_subtle));
+            ui.painter().rect_filled(side, egui::Rounding { nw: 14.0, sw: 14.0, ne: 0.0, se: 0.0 }, t.bg_secondary.to_opaque());
+            ui.painter().vline(side.right(), side.y_range(), Stroke::new(1.0_f32, t.border_subtle));
+            ui.painter().rect_stroke(modal, 14.0, Stroke::new(1.0_f32, t.accent.gamma_multiply(0.35)));
 
             // Your card: avatar, name, "Edit Profiles".
             let card = Rect::from_min_size(side.min + vec2(13.0, 12.0), vec2(228.0, 56.0));
@@ -905,8 +949,12 @@ impl Cruxy {
                         let selected = self.settings_tab == p.tab;
                         let (row, resp) = ui.allocate_exact_size(vec2(228.0, 36.0), Sense::click());
                         let row = Rect::from_min_size(row.min + vec2(4.0, 0.0), vec2(220.0, 36.0));
-                        if selected || resp.hovered() {
-                            ui.painter().rect_filled(row, 8.0, overlay(if selected { 0.16 } else { 0.08 }));
+                        let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+                        if selected {
+                            ui.painter().rect_filled(row, 8.0, t.accent.gamma_multiply(0.22));
+                            ui.painter().rect_filled(Rect::from_min_size(pos2(row.left(), row.top() + 8.0), vec2(3.0, 20.0)), 2.0, t.accent);
+                        } else if hover > 0.0 {
+                            ui.painter().rect_filled(row, 8.0, overlay(0.08 * hover));
                         }
                         let fg = if selected || resp.hovered() { t.header_primary } else { t.interactive_normal };
                         nav_icon(ui, p.icon, pos2(row.left() + 18.0, row.center().y), fg);
@@ -981,7 +1029,8 @@ impl Cruxy {
             // Header: where you are, and the close button.
             let title = NAV.iter().flat_map(|(_, pages)| pages.iter()).find(|p| p.tab == self.settings_tab).map_or("Profiles", |p| p.label);
             let title = crate::i18n::tr(title);
-            ui.painter().text(pos2(side.right() + 16.0, modal.top() + 25.0), Align2::LEFT_CENTER, title, crate::style::medium(16.0), t.header_primary);
+            ui.painter().text(pos2(side.right() + 20.0, modal.top() + 25.0), Align2::LEFT_CENTER, title, crate::style::medium(17.0), t.header_primary);
+            ui.painter().hline((side.right() + 1.0)..=(modal.right() - 1.0), modal.top() + 50.0, Stroke::new(1.0_f32, t.border_subtle));
             let x = Rect::from_center_size(pos2(modal.right() - 25.0, modal.top() + 25.0), vec2(32.0, 32.0));
             let xr = ui.interact(x, egui::Id::new("settings_close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::i18n::tr("Close (Esc)"));
             if xr.hovered() {
@@ -3024,7 +3073,9 @@ impl Cruxy {
         let mut changes = Vec::new();
         let notify_guilds = self.notify_allow_guilds();
         for (i, e) in self.plugins.entries().iter().enumerate() {
-            Frame::none().fill(t.bg_secondary).rounding(8.0).inner_margin(14.0).show(ui, |ui| {
+            let lit = ui.ctx().animate_bool_with_time(egui::Id::new(("plugin_card_lit", i)), ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new(("plugin_card_hover", i)))).unwrap_or(false), 0.15);
+            let edge = if e.enabled { t.accent.gamma_multiply(0.45 + 0.4 * lit) } else { t.border_subtle.lerp_to_gamma(t.accent, 0.5 * lit) };
+            let card = Frame::none().fill(t.bg_secondary.to_opaque()).rounding(12.0).stroke(Stroke::new(1.0_f32, edge)).inner_margin(16.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(bold(e.meta.name).size(16.0).color(t.header_primary));
@@ -3066,23 +3117,21 @@ impl Cruxy {
                         changes.push((i, key, v));
                     }
                 }
-                // The Transparency plugin's wallpaper search: a pick switches
-                // the background to it.
-                if e.enabled && e.meta.id == plugins::plugins::fx_plugins::TRANSPARENCY_ID {
-                    if let Some(url) = crate::ui::wallpaper::search_ui(ui, t, &e.settings.text("wallpaper")) {
-                        if !url.is_empty() {
-                            changes.push((i, "mode", SettingValue::Text("wallpaper".into())));
-                        }
-                        changes.push((i, "wallpaper", SettingValue::Text(url)));
-                    }
+                // (Wallpapers are picked from Home's Wallpaper button.)
+                if e.meta.id == plugins::plugins::fx_plugins::TRANSPARENCY_ID {
+                    ui.label(RichText::new(crate::i18n::tr("Pick a wallpaper with the Wallpaper button on Home.")).size(12.5).color(t.text_muted));
                 }
             });
-            ui.add_space(8.0);
+            let over = ui.rect_contains_pointer(card.response.rect);
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("plugin_card_hover", i)), over));
+            ui.add_space(10.0);
         }
         // Picking the overlay's corner forgets where it was dragged to.
         let overlay = self.plugins.entries().iter().position(|e| e.meta.id == plugins::plugins::fx_plugins::GAME_OVERLAY_ID);
         if let Some(o) = overlay.filter(|o| changes.iter().any(|(i, k, _)| i == o && *k == "position")) {
-            changes.push((o, "pos", SettingValue::Text(String::new())));
+            for key in crate::ui::overlay::PLACE_KEYS {
+                changes.push((o, key, SettingValue::Text(String::new())));
+            }
         }
         let changed = !toggles.is_empty() || !changes.is_empty();
         for (i, on) in toggles {
@@ -3632,7 +3681,12 @@ impl Cruxy {
         ui.label(RichText::new("Cruxy is a custom build of RustCord by VRonGitHub (PolyForm Noncommercial 1.0.0), with extra animations, transparency and a wallpaper search.").color(t.text_muted));
         ui.add_space(8.0);
         ui.label(crate::i18n::tr("Cruxy Plugins is Cruxy's mod system, inspired by Vencord. Turn its plugins on and off under Cruxy Plugins."));
-        ui.add_space(12.0);
+        ui.add_space(14.0);
+        if primary_button(ui, t, "Take the tour").clicked() {
+            self.settings_open = false;
+            crate::ui::tour::start();
+        }
+        ui.add_space(14.0);
         ui.label(
             RichText::new(crate::i18n::tr("Unofficial and not endorsed by Discord. Third-party clients are against Discord's Terms of Service; use at your own risk.")).color(t.text_muted),
         );
@@ -3736,13 +3790,15 @@ fn overlay_settings_ui(ui: &mut Ui, t: &Theme, s: &plugins::PluginSettings) -> V
         }
     }
     note(ui, t, "In a game, this unlocks the overlay: click its buttons, watch streams, and drag it anywhere on the screen.");
-    if !s.text("pos").is_empty() {
+    if crate::ui::overlay::PLACE_KEYS.iter().any(|k| !s.text(k).is_empty()) {
         ui.horizontal(|ui| {
             ui.set_height(36.0);
             ui.label(RichText::new(crate::i18n::tr("Dragged to its own spot")).color(t.text_normal));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if secondary_button(ui, t, "Reset Position").clicked() {
-                    out.push(("pos", SettingValue::Text(String::new())));
+                    for key in crate::ui::overlay::PLACE_KEYS {
+                        out.push((key, SettingValue::Text(String::new())));
+                    }
                 }
             });
         });

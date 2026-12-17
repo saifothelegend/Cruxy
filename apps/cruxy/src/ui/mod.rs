@@ -23,7 +23,9 @@ pub mod select;
 pub mod fx;
 pub mod overlay;
 pub mod notify_allow;
+pub mod tour;
 pub mod wallpaper;
+pub mod icon_picker;
 pub mod motion;
 mod popups;
 pub mod process_viewer;
@@ -62,6 +64,7 @@ pub mod spotify_player;
 pub mod app_directory;
 pub mod voice_notice;
 mod voice_note;
+pub mod usrbg;
 
 use crate::app::{Cruxy, Screen};
 use crate::style::{color_for, icon, icon_font, Theme};
@@ -277,7 +280,7 @@ impl Cruxy {
         let start = std::time::Instant::now();
         let themed = t.gradient.is_some();
         let fill = |c: Color32| if themed { Color32::TRANSPARENT } else { c };
-        SidePanel::left("guild_bar")
+        let bar = SidePanel::left("guild_bar")
             .exact_width(GUILD_BAR)
             .resizable(false)
             .show_separator_line(false)
@@ -286,6 +289,9 @@ impl Cruxy {
                 paint_theme_surface(ctx, ui.painter(), ui.max_rect(), 0.0, surface::FRAME, &t);
                 self.guild_bar(ui)
             });
+        // (The server list, down to the floating user panel.)
+        let servers = bar.response.rect;
+        tour::mark(ctx, "servers", servers.with_max_y((servers.bottom() - 16.0 - self.user_panel_height()).max(servers.top() + 60.0)));
         self.perf.add("servers", start);
         // Notices sit above the channel list and chat, right of the server list.
         let notice = self.voice_notice_shown();
@@ -431,8 +437,11 @@ impl Cruxy {
         self.server_dialog_ui(ctx);
         self.add_server_ui(ctx);
         self.badges_ui(ctx);
+        self.wallpaper_dialog_ui(ctx);
+        self.icon_dialog_ui(ctx);
+        self.tour_ui(ctx);
         self.fetch_wanted_badges();
-        self.fetch_wanted_registry();
+        usrbg::warm(ctx, &self.plugins);
         self.media_viewer_ui(ctx);
         self.camera_confirm_ui(ctx);
         self.video_fullscreen_ui(ctx);

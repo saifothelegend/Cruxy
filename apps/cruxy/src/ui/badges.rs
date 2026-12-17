@@ -362,79 +362,6 @@ pub fn tooltip_row(ui: &mut Ui, t: &Theme, b: &BadgeInfo) {
     });
 }
 
-/// Cruxy's own badge, which isn't one of Discord's (theirs are small numbers).
-const CRUXY_BADGE: u32 = u32::MAX;
-const CRUXY_ICON_URI: &str = "bytes://cruxy-badge.png";
-const CRUXY_ICON: &[u8] = include_bytes!("../../assets/cruxy-256.png");
-
-/// Cruxy's own badge: the app's icon.
-pub fn cruxy_icon() -> egui::ImageSource<'static> {
-    egui::ImageSource::Bytes { uri: CRUXY_ICON_URI.into(), bytes: egui::load::Bytes::Static(CRUXY_ICON) }
-}
-
-/// What a Cruxy badge tier asks of someone's join date.
-enum Since {
-    /// Joined before this day (UTC): an early tier, kept for good.
-    Before(i32, u32, u32),
-    /// On Cruxy for at least this many days.
-    Days(u64),
-}
-
-/// The Cruxy badge's tiers; the first that fits is the one shown.
-const CRUXY_TIERS: [(&str, Since); 7] = [
-    // The private builds, before the first public release (0.4.36).
-    ("Pioneer", Since::Before(2026, 12, 2)),
-    // The first public week, from 0.4.36.
-    ("True Supporter", Since::Before(2026, 12, 9)),
-    // The first three months after the public release.
-    ("Early Adopter", Since::Before(2027, 3, 2)),
-    ("Legend", Since::Days(365)),
-    ("Veteran", Since::Days(182)),
-    ("Regular", Since::Days(30)),
-    ("Newcomer", Since::Days(0)),
-];
-
-/// The tier of someone who joined at `joined`, at `now` (Unix seconds).
-pub fn cruxy_tier(joined: u64, now: u64) -> &'static str {
-    let fits = |since: &Since| match *since {
-        Since::Before(y, m, d) => chrono::NaiveDate::from_ymd_opt(y, m, d).and_then(|day| day.and_hms_opt(0, 0, 0)).is_some_and(|day| (joined as i64) < day.and_utc().timestamp()),
-        Since::Days(days) => now.saturating_sub(joined) >= days * 86_400,
-    };
-    CRUXY_TIERS.iter().find(|(_, since)| fits(since)).map_or("Newcomer", |(name, _)| name)
-}
-
-/// The Cruxy badge as a Discord badge, for Discord's hover card:
-/// "Cruxy", its tier, "User since 02/12/2026".
-fn cruxy_badge(m: &crate::registry::Membership, now: u64) -> BadgeInfo {
-    let tier = cruxy_tier(m.joined, now).to_string();
-    let since = chrono::DateTime::from_timestamp(m.joined as i64, 0).map(|d| d.with_timezone(&chrono::Local).format("%d/%m/%Y").to_string()).unwrap_or_default();
-    BadgeInfo {
-        id: CRUXY_BADGE,
-        name: "Cruxy".into(),
-        info_label: crate::i18n::trf("User since {since}", &[("since", &since)]),
-        big_icon: Some(CRUXY_ICON_URI.into()),
-        owned: true,
-        current_tier: Some(tier.clone()),
-        tiers: vec![BadgeTier { key: tier.clone(), name: crate::i18n::tr(&tier).to_string(), owned: true, ..Default::default() }],
-        ..Default::default()
-    }
-}
-
-/// The Cruxy badge's hover card: Discord's ([`tooltip_above`]), and a
-/// green "Using Cruxy right now" while they are.
-pub fn cruxy_tooltip_above(ui: &Ui, anchor: Rect, t: &Theme, m: &crate::registry::Membership) {
-    // (The card reads its art by address.)
-    ui.ctx().include_bytes(CRUXY_ICON_URI, CRUXY_ICON);
-    let b = cruxy_badge(m, chrono::Utc::now().timestamp().max(0) as u64);
-    hover_card(ui, anchor, t, CRUXY_BADGE, |ui| {
-        tooltip(ui, t, &b);
-        if m.online {
-            ui.add_space(4.0);
-            line(ui, crate::i18n::tr("Using Cruxy right now"), crate::style::medium(14.0), Color32::from_rgb(0x43, 0xa2, 0x5a), 18.0);
-        }
-    });
-}
-
 /// Discord's secondary button: mod 12 % (16 % hovered), a faint 1 px edge,
 /// 8 px corners, 14/18 medium white label.
 fn secondary_button(ui: &mut Ui, rect: Rect, id: egui::Id, label: &str) -> egui::Response {
@@ -1052,25 +979,3 @@ impl Cruxy {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::cruxy_tier;
-
-    fn noon(y: i32, m: u32, d: u32) -> u64 {
-        chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp() as u64
-    }
-
-    #[test]
-    fn early_tiers_stay_and_later_ones_grow() {
-        let years_later = noon(2030, 1, 1);
-        assert_eq!(cruxy_tier(noon(2026, 11, 20), years_later), "Pioneer");
-        assert_eq!(cruxy_tier(noon(2026, 12, 2), years_later), "True Supporter");
-        assert_eq!(cruxy_tier(noon(2026, 12, 8), noon(2026, 12, 8)), "True Supporter");
-        assert_eq!(cruxy_tier(noon(2026, 12, 9), noon(2026, 12, 9)), "Early Adopter");
-        let joined = noon(2027, 6, 1);
-        assert_eq!(cruxy_tier(joined, joined), "Newcomer");
-        assert_eq!(cruxy_tier(joined, joined + 30 * 86_400), "Regular");
-        assert_eq!(cruxy_tier(joined, joined + 182 * 86_400), "Veteran");
-        assert_eq!(cruxy_tier(joined, joined + 365 * 86_400), "Legend");
-    }
-}
